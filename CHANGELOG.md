@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 zebrac is a fork of [poop](https://github.com/andrewrk/poop). This changelog covers the poop lineage starting at v0.3.0 and tracks zebrac-specific changes after [0.5.0] section.
 
+## [Unreleased]
+
+### Changed
+
+- The README header links to the downloads, the changelog, and the JSON section. An example report and the ready-made binaries now come first.
+- New logo, drawn for light and dark pages. The logo files that carry the Z of the Zig logo are licensed CC BY-SA 4.0; `NOTICE` has the details.
+
 ## [0.6.3] - 2026-09-30
 
 0.6.3 aligns columns across command tables and clarifies what zebrac reports. Command syntax, statistical calculations, and JSON schema v1 are unchanged from 0.6.2.

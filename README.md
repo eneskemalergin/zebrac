@@ -1,6 +1,14 @@
 <!-- markdownlint-disable MD033 MD036 MD038 MD041 -->
 <p align="center">
-  <img src="assets/zebrac-logo-v2.svg" alt="zebrac logo" width="280">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-readme-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-readme-light.svg">
+    <img src="assets/logo-readme-light.svg" alt="zebrac logo: a zebra's head whose stripes run out as benchmark bars, above the name zebrac" width="180">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Compare commands by time, memory, page faults and CPU counters, on Linux.</strong>
 </p>
 
 <p align="center">
@@ -8,25 +16,74 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/eneskemalergin/zebrac/actions/workflows/ci.yml">
-    <img src="https://github.com/eneskemalergin/zebrac/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI">
-  </a>
-  <img src="https://img.shields.io/badge/version-v0.6.3-8A2BE2?style=flat-square" alt="v0.6.3">
-  <img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig 0.16.0">
-  <img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT">
-  <img src="https://img.shields.io/badge/linux-x86%20%7C%20x86__64%20%7C%20aarch64%20%7C%20riscv64-1793D1?style=flat-square" alt="Linux">
+  <a href="https://github.com/eneskemalergin/zebrac/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zebrac/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;logo=githubactions&amp;logoColor=white" alt="CI status"></a>
+  <a href="https://github.com/eneskemalergin/zebrac/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zebrac?style=flat-square&amp;label=release&amp;color=8B5CF6" alt="Latest release"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Linux-x86%20%7C%20x86__64%20%7C%20aarch64%20%7C%20riscv64-64748B?style=flat-square" alt="Linux on x86, x86_64, aarch64, and riscv64"></a>
+  <a href="#build"><img src="https://img.shields.io/badge/Zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Built with Zig 0.16.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <b>zebrac</b> is a fork of <a href="https://github.com/andrewrk/poop">poop</a>. Adds JSON output, warmup runs, configurable sample limits, shell-like quoting, cross-compilation, and tests.<br>
-  <a href="CHANGELOG.md">CHANGELOG</a>
+  <a href="https://github.com/eneskemalergin/zebrac/releases/latest"><img src="https://img.shields.io/badge/download-binaries-0F766E?style=flat-square" alt="Download ready-made binaries"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-history-E05D44?style=flat-square" alt="Changelog"></a>
+  <a href="#json-output"><img src="https://img.shields.io/badge/JSON%20output-schema%201-0066CC?style=flat-square" alt="JSON output, schema 1"></a>
+  <a href="https://github.com/andrewrk/poop"><img src="https://img.shields.io/badge/fork%20of-poop-7C3AED?style=flat-square" alt="Fork of poop"></a>
+  <a href="https://github.com/eneskemalergin/zebrac/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues"></a>
 </p>
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
+
+zebrac runs your commands directly, without a shell, and reports wall time, peak memory, page faults, and five CPU counters for each. With two or more commands, it runs them in balanced rounds and shows how each one differs from the first.
+
+It is a fork of [poop](https://github.com/andrewrk/poop) by Andrew Kelley. It adds page faults, warmup runs, sample limits, balanced rounds, command quoting, and JSON output.
+
+```bash
+zebrac 'gzip -c data.txt' 'zstd -c data.txt'
+```
+
+```text
+Benchmark 1 (18 runs): gzip -c data.txt
+  measurement         mean ± σ          min … max     outliers  delta
+  wall_time          503ms ± 47.2ms   448ms … 591ms   0 (0%)    0%
+  peak_rss          1.75MB ± 113KB   1.65MB … 1.95MB  0 (0%)    0%
+  minor_faults         209 ± 1.24       207 … 210     0 (0%)    0%
+  cpu_cycles         1.98G ± 10.4M    1.96G … 2.01G   1 (6%)    0%
+  instructions       2.20G ± 81.4     2.20G … 2.20G   0 (0%)    0%
+  cache_references    272M ± 5.01M     262M … 282M    0 (0%)    0%
+  cache_misses        504K ± 487K      155K … 2.33M   2 (11%)   0%
+  branch_misses      23.0M ± 48.4K    23.0M … 23.1M   0 (0%)    0%
+Benchmark 2 (18 runs): zstd -c data.txt
+  measurement         mean ± σ          min … max     outliers  delta
+  wall_time         64.8ms ± 6.97ms  56.5ms … 79.3ms  0 (0%)    -87.1%
+  peak_rss          16.1MB ± 236KB   15.6MB … 16.5MB  0 (0%)    +821.0%
+  minor_faults       3.63K ± 2.18     3.63K … 3.64K   0 (0%)    +1641.5%
+  cpu_cycles          226M ± 6.43M     219M … 247M    2 (11%)   -88.6%
+  instructions        453M ± 35.9      453M … 453M    1 (6%)    -79.4%
+  cache_references   23.2M ± 122K     23.0M … 23.4M   0 (0%)    -91.5%
+  cache_misses       8.39M ± 60.5K    8.28M … 8.52M   0 (0%)    +1563.2%
+  branch_misses      1.29M ± 5.54K    1.28M … 1.30M   0 (0%)    -94.4%
+```
+
+Here `zstd` takes 87% less time than `gzip` and nine times the memory. The numbers depend on the machine and the file.
 
 ## Quick start
 
 zebrac runs on Linux and needs `perf_event_open` (if counters fail, `--help` mentions `perf_event_paranoid`).
+
+The [latest release](https://github.com/eneskemalergin/zebrac/releases/latest) has a ready-made static binary for each CPU type: `x86_64`, `aarch64`, `riscv64`, and `x86`. Download the archive for yours, unpack it, and run it. `SHA256SUMS` lists the checksums.
+
+```bash
+tar -xzf zebrac-*-linux.tar.gz
+./zebrac ./app-old ./app-new
+```
+
+Or build it with [Zig](https://ziglang.org/) 0.16.0:
 
 ```bash
 git clone https://github.com/eneskemalergin/zebrac
@@ -55,7 +112,7 @@ For `n` sorted samples, median and quartiles select existing values without inte
 
 One sample cannot estimate spread. The table and JSON still report zero standard deviation for one sample as a convention, not evidence of no variation. A zero outlier count in a small sample does not establish stability.
 
-Zebrac starts your program directly without `/bin/sh`. Paths with spaces need quoting ([below](#quoting)). Compared to upstream [poop](https://github.com/andrewrk/poop), this fork adds warmup, min/max sample limits, `--json`, `--` to stop flag parsing, and `--json=path` for awkward paths.
+Zebrac starts your program directly without `/bin/sh`. Paths with spaces need quoting ([below](#quoting)).
 
 ## Examples
 
@@ -138,7 +195,7 @@ Default `zig build` installs one stripped ReleaseFast binary to `zig-out/bin/zeb
 
 ## Releasing
 
-1. Bump `version` in `src/help.zig`, the README badge, and add a `CHANGELOG.md` section.
+1. Bump `version` in `src/help.zig` and add a `CHANGELOG.md` section.
 2. Commit on `main`, then tag and push: `git tag v0.6.3 && git push origin v0.6.3`
 3. [release.yml](.github/workflows/release.yml) runs CI, builds all four Linux targets, packages `zebrac-<tag>-<arch>-linux.tar.gz` plus `SHA256SUMS`, and opens a GitHub Release with the matching CHANGELOG section as release notes.
 
@@ -150,9 +207,15 @@ Related: [poop](https://github.com/andrewrk/poop) (upstream), [perf](https://per
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The logo files in `assets/` that carry the Z of the Zig logo are licensed CC BY-SA 4.0, as [NOTICE](NOTICE) details.
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/footer-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/footer-light.svg">
+    <img src="assets/footer-light.svg" alt="" width="480">
+  </picture>
+</p>
 
 <p align="center"><em>
 Cold gates swing in time,<br>

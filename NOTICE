@@ -1,0 +1,18 @@
+zebrac is licensed under the MIT License (see LICENSE). The files named below
+are not.
+
+---
+
+Zig logo (https://github.com/ziglang/logo), logo files in assets/
+
+The Z in these files is the logomark of the Zig logo, by the Zig Software
+Foundation, licensed under the Creative Commons Attribution-ShareAlike 4.0
+International License, https://creativecommons.org/licenses/by-sa/4.0/:
+
+  assets/logo-readme-dark.svg, assets/logo-readme-light.svg
+  assets/footer-dark.svg, assets/footer-light.svg
+
+Changes: the Z is scaled and recolored, and combined with zebrac's own drawing.
+These adapted files are licensed under CC BY-SA 4.0 as well, not under the MIT
+License. None of them is compiled into the program or packed with its releases.
+The material is provided as is, without warranties, as the license states.
