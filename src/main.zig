@@ -893,6 +893,13 @@ fn anyCommandTriggersOutlierNote(commands: []const Command) bool {
     return false;
 }
 
+fn everyCommandHasOneSample(commands: []const Command) bool {
+    for (commands) |command| {
+        if (command.sample_count != 1) return false;
+    }
+    return commands.len > 0;
+}
+
 const CommandBenchmarkConfig = struct {
     min_samples: u64,
     max_samples: u64,
@@ -1264,12 +1271,18 @@ fn runOneWarmup(
         .exited => |code| {
             if (code != 0 and !config.allow_failures) {
                 std.debug.print("\nerror: warmup for '{s}' failed with exit code {d}\n", .{ command.raw_cmd, code });
+                std.debug.print("hint: pass --allow-failures to capture stderr from failing runs\n", .{});
                 printCollectionNotesOnStop(stderr_w, commands);
                 return error.CliReported;
             }
         },
-        else => {
-            std.debug.print("error: warmup terminated unexpectedly\n", .{});
+        .signal => |signal| {
+            std.debug.print("\nerror: warmup for '{s}' terminated by signal {d}\n", .{ command.raw_cmd, @intFromEnum(signal) });
+            printCollectionNotesOnStop(stderr_w, commands);
+            return error.CliReported;
+        },
+        .stopped, .unknown => {
+            std.debug.print("\nerror: warmup for '{s}' ended abnormally\n", .{command.raw_cmd});
             printCollectionNotesOnStop(stderr_w, commands);
             return error.CliReported;
         },
@@ -1541,6 +1554,18 @@ fn reportJsonFileError(path: []const u8, err: anyerror) void {
     });
 }
 
+// `--json ./app` reads the program as the output path. An executable file that starts
+// with '{' is an earlier result on a file system that marks every file executable.
+fn replacesProgram(io: Io, dir: Io.Dir, path: []const u8) bool {
+    const stat = dir.statFile(io, path, .{}) catch return false;
+    if (stat.kind != .file or stat.permissions.toMode() & 0o111 == 0) return false;
+    const file = dir.openFile(io, path, .{}) catch return true;
+    defer file.close(io);
+    var first: [1]u8 = undefined;
+    const length = file.readStreaming(io, &.{&first}) catch return true;
+    return length == 0 or first[0] != '{';
+}
+
 fn existingJsonFilePermissions(io: Io, path: []const u8) !?Io.File.Permissions {
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -1651,6 +1676,18 @@ fn runMain(init: process.Init) !void {
         }
     }
 
+    if (json_path) |path| {
+        if (replacesProgram(io, .cwd(), path)) {
+            @branchHint(.cold);
+            std.debug.print(
+                \\error: --json would replace the program '{s}' with JSON
+                \\hint: put -- before the commands, or name another file with --json=<path>
+                \\
+            , .{path});
+            process.exit(1);
+        }
+    }
+
     const group_budget_ns = validateRunInput(
         commands.items.len,
         min_samples,
@@ -1683,6 +1720,18 @@ fn runMain(init: process.Init) !void {
             exitSampleLimitError(error.MinSamplesExceedsMax);
         },
     };
+
+    if (json_path != null) {
+        if (firstCommandWithoutJsonText(commands.items)) |command_index| {
+            @branchHint(.cold);
+            std.debug.print(
+                \\error: --json needs command text in UTF-8; command {d} is not
+                \\hint: run it without --json
+                \\
+            , .{command_index + 1});
+            process.exit(1);
+        }
+    }
 
     var run_notes: std.ArrayList([]const u8) = .empty;
     if (max_samples_clamped_from) |requested| {
@@ -1782,7 +1831,8 @@ fn runMain(init: process.Init) !void {
         stderr_w,
     );
 
-    try writeAllowedFailureNotes(stderr_w, commands.items);
+    // Notes are advice: a stream that cannot take them does not cost the results.
+    writeAllowedFailureNotes(stderr_w, commands.items) catch {};
 
     // Sorting can use ordinary arena memory now because no target remains.
     const sort_scratch = try arena.alloc(Sample, @intCast(max_samples));
@@ -1818,6 +1868,9 @@ fn runMain(init: process.Init) !void {
     if (warmup == 0) {
         try run_notes.append(arena, "--warmup 0; first measured run may include cold-start effects");
     }
+    if (everyCommandHasOneSample(commands.items)) {
+        try run_notes.append(arena, help.one_sample_note);
+    }
     if (anyCommandTriggersOutlierNote(commands.items)) {
         try run_notes.append(arena, try std.fmt.allocPrint(
             arena,
@@ -1826,9 +1879,10 @@ fn runMain(init: process.Init) !void {
         ));
     }
 
-    try help.printRunNotes(stderr_w, run_notes.items);
+    help.printRunNotes(stderr_w, run_notes.items) catch {};
 
-    try printCommandResults(stdout_w, terminal, commands.items);
+    // The JSON is written even when the table cannot be printed.
+    const table_result = printCommandResults(stdout_w, terminal, commands.items);
 
     if (json_path) |path| {
         var file_buf: [json_file_buf_len]u8 = undefined;
@@ -1874,6 +1928,7 @@ fn runMain(init: process.Init) !void {
         if (!quiet) try stdout_w.print("results written to {s}\n", .{path});
     }
 
+    try table_result;
     try stdout_w.flush();
 }
 
@@ -1894,6 +1949,15 @@ const JsonRunConfig = struct {
     warmup: usize,
     allow_failures: bool,
 };
+
+// A JSON string holds Unicode text only. The arguments are pieces of the command
+// text cut at ASCII bytes, so valid command text makes every argument valid.
+fn firstCommandWithoutJsonText(commands: []const Command) ?usize {
+    for (commands, 0..) |command, command_index| {
+        if (!std.unicode.utf8ValidateSlice(command.raw_cmd)) return command_index;
+    }
+    return null;
+}
 
 fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !void {
     var s = std.json.Stringify{
@@ -3324,48 +3388,47 @@ test "[integration] - [JSON v1]: preserves parsed UTF-8, quoting, and empty argu
     for (json_argv, expected_argv) |actual, expected| try std.testing.expectEqualStrings(expected, actual.string);
 }
 
-test "[regression] - [JSON v1]: characterizes the deferred non-UTF-8 array defect" {
-    const raw = "/bin/true '\xff' '\xc3' ''";
+test "[failure] - [JSON v1]: finds the first command whose text is not UTF-8" {
+    const cases = [_]struct { commands: []const []const u8, want: ?usize }{
+        .{ .commands = &.{ "/bin/true", "/bin/true 'caf\xc3\xa9'" }, .want = null },
+        .{ .commands = &.{ "/bin/true", "/bin/true \xff" }, .want = 1 },
+        .{ .commands = &.{ "/bin/\xc3", "/bin/true \xff" }, .want = 0 },
+        // The arguments join into valid text, but the command text is not valid.
+        .{ .commands = &.{"/bin/true \xc3''\xa9"}, .want = 0 },
+        .{ .commands = &.{"/bin/true \xc0\xaf"}, .want = 0 },
+        .{ .commands = &.{"/bin/true \xed\xa0\x80"}, .want = 0 },
+    };
+    for (cases) |case| {
+        var commands: [2]Command = undefined;
+        for (case.commands, commands[0..case.commands.len]) |raw, *command| {
+            command.* = .{
+                .raw_cmd = raw,
+                .argv = &.{},
+                .measurements = undefined,
+                .failed_sample_count = 0,
+            };
+        }
+        try std.testing.expectEqual(
+            case.want,
+            firstCommandWithoutJsonText(commands[0..case.commands.len]),
+        );
+    }
+}
+
+test "[property] - [JSON v1]: UTF-8 command text parses into UTF-8 arguments" {
+    const commands = [_][]const u8{
+        "/bin/true caf\xc3\xa9",
+        "/bin/true \\\xc3\xa9 '\xe2\x82\xac'\"\xf0\x9f\x98\x80\"",
+        "'\xc3\xa9\\' \"a'\xc3\xbc\" ''",
+    };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv_parse.parseCommandLine(arena.allocator(), &argv, raw);
-    try std.testing.expectEqual(@as(usize, 4), argv.items.len);
-    try std.testing.expectEqualStrings("\xff", argv.items[1]);
-    try std.testing.expectEqualStrings("\xc3", argv.items[2]);
-    var commands = [_]Command{.{
-        .raw_cmd = raw,
-        .argv = argv.items,
-        .measurements = measurementsFromParts(testMeasurement(.nanoseconds), testMeasurement(.bytes), testMeasurement(.count)),
-        .sample_count = 2,
-        .failed_sample_count = 2,
-    }};
-    var buffer: [8192]u8 = undefined;
-    var writer = Io.Writer.fixed(&buffer);
-    try printJsonOutput(&writer, &commands, .{
-        .duration_ms = 0,
-        .min_samples = 2,
-        .max_samples = 2,
-        .max_samples_requested = null,
-        .warmup = 0,
-        .allow_failures = true,
-    });
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
-    defer parsed.deinit();
-    const result = parsed.value.object.get("results").?.array.items[0].object;
-    // Characterize the existing schema defect without changing accepted bytes.
-    const json_raw = result.get("command").?.array.items;
-    try std.testing.expectEqual(raw.len, json_raw.len);
-    for (json_raw, raw) |actual, expected| try std.testing.expectEqual(@as(i64, expected), actual.integer);
-    const json_argv = result.get("argv").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), json_argv.len);
-    try std.testing.expectEqualStrings("/bin/true", json_argv[0].string);
-    for (json_argv[1..3], [_]i64{ 255, 195 }) |actual, expected| {
-        try std.testing.expectEqual(@as(usize, 1), actual.array.items.len);
-        try std.testing.expectEqual(expected, actual.array.items[0].integer);
+    for (commands) |raw| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(raw));
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv_parse.parseCommandLine(arena.allocator(), &argv, raw);
+        for (argv.items) |arg| try std.testing.expect(std.unicode.utf8ValidateSlice(arg));
     }
-    try std.testing.expectEqualStrings("", json_argv[3].string);
-    try std.testing.expectEqual(@as(i64, 2), result.get("failed_sample_count").?.integer);
 }
 
 test "[failure] - [JSON output]: stops on a failed write and explains file errors" {
@@ -3391,6 +3454,35 @@ test "[failure] - [JSON output]: stops on a failed write and explains file error
     try std.testing.expectEqualStrings("no space left on the device", jsonFileErrorMessage(error.NoSpaceLeft));
     try std.testing.expectEqualStrings("access denied", jsonFileErrorMessage(error.AccessDenied));
     try std.testing.expectEqualStrings("the write failed", jsonFileErrorMessage(error.WriteFailed));
+}
+
+test "[integration] - [JSON path]: recognizes a program that the output would replace" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const files = [_]struct { name: []const u8, text: []const u8, mode: std.posix.mode_t, want: bool }{
+        .{ .name = "script", .text = "#!/bin/sh\n", .mode = 0o755, .want = true },
+        .{ .name = "binary", .text = "\x7fELF", .mode = 0o700, .want = true },
+        .{ .name = "group-only", .text = "#!/bin/sh\n", .mode = 0o610, .want = true },
+        .{ .name = "unreadable", .text = "#!/bin/sh\n", .mode = 0o111, .want = true },
+        .{ .name = "empty", .text = "", .mode = 0o755, .want = true },
+        .{ .name = "earlier-result", .text = "{\n}\n", .mode = 0o777, .want = false },
+        .{ .name = "notes", .text = "#!/bin/sh\n", .mode = 0o644, .want = false },
+    };
+    for (files) |entry| {
+        const file = try tmp.dir.createFile(io, entry.name, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, entry.text);
+        try file.setPermissions(io, .fromMode(entry.mode));
+        try std.testing.expectEqual(entry.want, replacesProgram(io, tmp.dir, entry.name));
+    }
+    try tmp.dir.symLink(io, "script", "link", .{});
+    try std.testing.expect(replacesProgram(io, tmp.dir, "link"));
+    try std.testing.expect(!replacesProgram(io, tmp.dir, "missing"));
+    try std.testing.expect(!replacesProgram(io, tmp.dir, "."));
 }
 
 test "[unit] - [outlier note]: requires the configured rate and metric count" {
@@ -3445,6 +3537,16 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
     zero_n.outlier_count = 99;
     try std.testing.expect(!metricExceedsOutlierRateThreshold(zero_n));
     try std.testing.expect(!measurementsTriggerOutlierNote(measurementsFill(zero_n)));
+}
+
+test "[unit] - [one-sample note]: applies only when every command has one sample" {
+    const one = commandWithOnlyWallOutlierPct(1, 0);
+    const two = commandWithOnlyWallOutlierPct(2, 0);
+    try std.testing.expect(everyCommandHasOneSample(&.{one}));
+    try std.testing.expect(everyCommandHasOneSample(&.{ one, one, one }));
+    try std.testing.expect(!everyCommandHasOneSample(&.{two}));
+    try std.testing.expect(!everyCommandHasOneSample(&.{ one, two }));
+    try std.testing.expect(!everyCommandHasOneSample(&.{}));
 }
 
 test "[unit] - [stderr capture]: keeps a bounded prefix and truncation state" {

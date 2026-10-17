@@ -7,6 +7,9 @@ pub const version = "0.6.3";
 pub const max_samples_cap: u64 = 10_000;
 const wrap_width: usize = 78;
 
+pub const one_sample_note =
+    "one sample per command; it cannot show spread, so ± 0 does not mean the runs agree";
+
 pub const SampleLimitsError = error{
     MinSamplesZero,
     MaxSamplesZero,
@@ -64,6 +67,11 @@ const usage_rest =
     \\  not total simultaneous memory for the process tree. Memory inherited
     \\  before exec can also set the RSS high-water mark.
     \\
+    \\  All runs share zebrac's standard input, warmups included. The first
+    \\  run that reads it uses it up, and later runs see its end. Give the
+    \\  command a file name instead, or open the file in every run:
+    \\    zebrac "sh -c 'sha256sum < data.bin'"
+    \\
     \\  Two or more commands: first is the baseline, rest show delta %.
     \\
     \\What gets measured (each measured run):
@@ -77,6 +85,9 @@ const usage_rest =
     \\  cache_references perf hardware counter
     \\  cache_misses     perf hardware counter
     \\  branch_misses    perf hardware counter
+    \\
+    \\  The five counters cover user-mode work only. Time in the kernel is
+    \\  part of wall_time but not of cpu_cycles.
     \\
     \\Sampling:
     \\  Commands run in complete rounds. Each round runs every command once
@@ -93,9 +104,10 @@ const usage_rest =
     \\  appears in every completed round. Equal min/max limits give an exact
     \\  sample count.
     \\  min/max-samples must be at least 1; min above max: exit before
-    \\  spawn. Notes (clamp, 2+ metric outlier rate, --warmup 0) print on stderr
-    \\  once before the results table. Non-TTY stderr skips the progress bar
-    \\  during sampling; the results table still prints unless -q.
+    \\  spawn. Notes (clamp, one sample, 2+ metric outlier rate, --warmup 0)
+    \\  print on stderr once before the results table.
+    \\  Non-TTY stderr skips the progress bar during sampling; the results
+    \\  table still prints unless -q.
     \\
     \\  -f (--allow-failures): a non-zero exit during warmup or measurement
     \\  does not stop the benchmark. Failed measured runs stay in means.
@@ -120,7 +132,8 @@ const usage_rest =
     \\    -q, --quiet              no progress bar or results table
     \\    --json [<path>]          write results JSON [zebrac-results.json]
     \\    --json=<path>            same as --json <path>
-    \\                             (summaries only; no compare deltas)
+    \\                             (summaries only; no compare deltas;
+    \\                             command text must be UTF-8)
     \\    -f, --allow-failures     keep sampling on non-zero exit
     \\
     \\  Operand separator:
@@ -227,6 +240,8 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = "include descendants that the command waited for" },
         .{ .haystack = usage_text, .needle = "not total simultaneous memory" },
         .{ .haystack = usage_text, .needle = "before exec can also set the RSS high-water mark" },
+        .{ .haystack = usage_text, .needle = "share zebrac's standard input" },
+        .{ .haystack = usage_text, .needle = "cover user-mode work only" },
         .{ .haystack = usage_text, .needle = "perf_event_paranoid" },
         .{ .haystack = usage_text, .needle = "--version" },
         .{ .haystack = usage_text, .needle = "NO_COLOR" },

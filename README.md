@@ -100,17 +100,19 @@ All command tables in one report share column widths, so the same fields line up
 
 ## What it measures
 
-Nine fields per sample: `wall_time`, `peak_rss`, `minor_faults`, `major_faults`, and five perf counters (`cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, `branch_misses`). Wall time starts just before zebrac starts the program and ends when that program exits. Each measured sample gets a new perf counter group. Zebrac rejects the counters unless the kernel reports that they ran for all of their enabled time.
+Nine fields per sample: `wall_time`, `peak_rss`, `minor_faults`, `major_faults`, and five perf counters (`cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, `branch_misses`). Wall time starts just before zebrac starts the program and ends when that program exits. Each measured sample gets a new perf counter group. Zebrac rejects the counters unless the kernel reports that they ran for all of their enabled time. The counters cover user-mode work only: time in the kernel is part of `wall_time` but not of `cpu_cycles`. `perf stat -e cycles:u` counts the same way.
 
 `peak_rss` is the maximum RSS returned by Linux `wait4`, converted from KiB to bytes. It can include descendants the command waited for; it is not total simultaneous process-tree memory. Memory inherited before `exec` can also set the high-water mark. Fault counts can include waited-for descendants. Minor faults require no I/O; major faults require I/O.
 
 Zebrac waits only for the program it starts. If that program starts background work, it must wait for the work before it exits. Otherwise the background process can overlap later samples. Waiting keeps that work inside the wall-time sample. Resource accounting and hardware counters need not cover the same processes or interval.
 
+All runs share zebrac's standard input, warmups included. The first run that reads it uses it up, and later runs see its end. To give every run the same data, name the file in the command, or open it there: `zebrac "sh -c 'sha256sum < data.bin'"`. The shell is then part of what you measure.
+
 `major_faults` drops out of the printed tables only if every command reported zero. JSON always keeps it. Each metric gets mean, σ, min, max, quartiles, and an outlier count. With two or more commands, each command keeps its own samples and summary. Later tables show the signed change in their mean relative to the first command: `+N%` means more of that measurement and `-N%` means less. Only wall time maps directly to slower or faster. The percentage does not include an uncertainty range or warning mark. If any command has fewer than two samples, every table shows `n/a` for that metric. A first-command mean that is zero or nearly zero also shows `n/a`.
 
 For `n` sorted samples, median and quartiles select existing values without interpolation. Using zero-based indexes and integer division, median selects `n / 2`, `q1` selects `n / 4`, and `q3` selects `n - n / 4`. For fewer than four samples, `q3` selects the last value instead. An even sample count uses the upper-middle value as median: `[10, 20, 30, 40]` gives `q1 = 20`, `median = 30`, and `q3 = 40`. Standard deviation uses the sample formula with divisor `n - 1` for two or more samples.
 
-One sample cannot estimate spread. The table and JSON still report zero standard deviation for one sample as a convention, not evidence of no variation. A zero outlier count in a small sample does not establish stability.
+One sample cannot estimate spread. The table and JSON still report zero standard deviation for one sample as a convention, not evidence of no variation, and a note on stderr says so. A zero outlier count in a small sample does not establish stability.
 
 Zebrac starts your program directly without `/bin/sh`. Paths with spaces need quoting ([below](#quoting)).
 
@@ -156,7 +158,7 @@ No `$VAR`, backticks, globs, pipes, or redirects.
 
 ## JSON output
 
-`--json` writes summaries to `zebrac-results.json` by default. When it comes before the command, use `--json -- './myapp'` so the command is not mistaken for a path. Use `--json=path` when the path starts with `-`.
+`--json` writes summaries to `zebrac-results.json` by default. When it comes before the command, use `--json -- './myapp'` so the command is not mistaken for a path. zebrac refuses a path that names a program. Use `--json=path` when the path starts with `-`.
 
 Zebrac finishes the JSON in the destination directory before it replaces the requested path. If writing fails, an existing regular file stays unchanged. A successful replacement keeps that file's permissions. The destination path itself is replaced, so a symlink at that path is not followed.
 
@@ -176,7 +178,7 @@ print(data["results"][0]["minor_faults"]["mean"])
 
 Each result has `sample_count`, `failed_sample_count`, `argv`, and the nine metrics above. Each metric object carries `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, `unit`. Root also has `schema_version`, `zebrac_version`, and `config` (duration, sample limits, warmup, `allow_failures`, `max_samples_cap`, and nullable `max_samples_requested`).
 
-`max_samples_requested` is always present: it is `null` unless the requested maximum was clamped. With valid UTF-8 command text, `command` and each `argv` entry are strings. Known schema v1 defect: invalid UTF-8 text becomes an array of byte values instead. Those commands still execute; readers that require strings should use valid UTF-8 command text.
+`max_samples_requested` is always present: it is `null` unless the requested maximum was clamped. `command` and each `argv` entry are always strings. A JSON string cannot hold text that is not UTF-8, so `--json` refuses such a command before anything runs. The command still runs without `--json`.
 
 To compare tools on run time and peak memory together, [isocost](https://github.com/eneskemalergin/isocost) reads this JSON and draws speed and memory figures relative to a reference tool, with a Markdown report and a JSON summary.
 

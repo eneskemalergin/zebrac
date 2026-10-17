@@ -9,10 +9,22 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). This changelog cov
 
 ## [Unreleased]
 
+### Added
+
+- A note on stderr when each command has one measured sample, because one sample cannot show spread. The numbers and the JSON are unchanged.
+
 ### Changed
 
 - The README header links to the downloads, the changelog, and the JSON section. An example report and the ready-made binaries now come first.
+- Help and the README say that all runs share one standard input, which only the first run that reads it can use, and that the CPU counters cover user-mode work only.
 - New logo, drawn for light and dark pages. The logo files that carry the Z of the Zig logo are licensed CC BY-SA 4.0; `NOTICE` has the details.
+
+### Fixed
+
+- `--json` refuses to replace a program. `zebrac --json ./app-old ./app-new` takes `./app-old` as the output path, and it overwrote that program with JSON.
+- A command that crashes in a warmup is named together with its signal, and a warmup that fails gives the same `--allow-failures` hint as a measured run. The crash message was only "warmup terminated unexpectedly".
+- `--json` writes its file even when the table or a note cannot be printed, as in `zebrac --json=r.json ./app | head -1`. The results were lost before.
+- `--json` refuses a command whose text is not valid UTF-8, before anything runs. Such text was written as an array of numbers where readers expect a string. The command still runs without `--json`.
 
 ## [0.6.3] - 2026-09-30
 
