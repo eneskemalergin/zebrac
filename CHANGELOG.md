@@ -1,30 +1,40 @@
 <!-- markdownlint-disable MD024 -->
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to zebrac are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the command line, the report, or the JSON output.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-zebrac is a fork of [poop](https://github.com/andrewrk/poop). This changelog covers the poop lineage starting at v0.3.0 and tracks zebrac-specific changes after [0.5.0] section.
+zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 0.3.0 to 0.5.0 are poop's own; zebrac's changes start at 0.5.1.
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-10-17
+
+0.6.4 protects your programs and your results: `--json` no longer overwrites a program, and it writes its file even when something cannot be printed. What zebrac measures, how it summarizes the samples, and the JSON format are the same as in 0.6.3.
+
+One change needs action:
+
+- **Leave out `--json` for a command whose text is not valid UTF-8.** Together they now stop with an error before anything runs. Without `--json`, the command runs as before.
+
 ### Added
 
-- A note on stderr when each command has one measured sample, because one sample cannot show spread. The numbers and the JSON are unchanged.
+- **One-sample note**: when each command has only one measured sample, a note on stderr says that one sample cannot show spread.
 
 ### Changed
 
-- The README header links to the downloads, the changelog, and the JSON section. An example report and the ready-made binaries now come first.
-- Help and the README say that all runs share one standard input, which only the first run that reads it can use, and that the CPU counters cover user-mode work only.
-- New logo, drawn for light and dark pages. The logo files that carry the Z of the Zig logo are licensed CC BY-SA 4.0; `NOTICE` has the details.
+- **Help and README**:
+  - All runs share one standard input, so only the first run that reads it gets the data. Both texts show how to give every run the same input.
+  - The five CPU counters cover user-mode work only.
+  - The README starts with an example report and the ready-made binaries.
+- **Logo**: zebrac has a new logo, drawn for light and dark pages. The files that carry the Z of the Zig logo are licensed under CC BY-SA 4.0, as `NOTICE` explains.
 
 ### Fixed
 
-- `--json` refuses to replace a program. `zebrac --json ./app-old ./app-new` takes `./app-old` as the output path, and it overwrote that program with JSON.
-- A command that crashes in a warmup is named together with its signal, and a warmup that fails gives the same `--allow-failures` hint as a measured run. The crash message was only "warmup terminated unexpectedly".
-- `--json` writes its file even when the table or a note cannot be printed, as in `zebrac --json=r.json ./app | head -1`. The results were lost before.
-- `--json` refuses a command whose text is not valid UTF-8, before anything runs. Such text was written as an array of numbers where readers expect a string. The command still runs without `--json`.
+- **Overwritten programs** (`--json`): zebrac refuses an output path that names a program, before anything runs. Before, `zebrac --json ./app-old ./app-new` took `./app-old` as the path and replaced that program with JSON.
+- **Lost results** (`--json`): the file is written even when the table or a note cannot be printed, as in `zebrac --json=r.json ./app | head -1`.
+- **Command text** (`--json`): `command` and `argv` are always text. Before, text that is not valid UTF-8 became a list of numbers.
+- **Failed warmups**:
+  - A command that crashes in a warmup is named together with its signal.
+  - A command that fails in a warmup gets the same `--allow-failures` hint as in a measured run.
 
 ## [0.6.3] - 2026-09-30
 
@@ -295,3 +305,8 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - **CI pipeline** via GitHub Actions
 - **MIT license**
 - `--help` flag with grouped Sampling and Output sections
+
+[0.6.4]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.4
+[0.6.3]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.3
+[0.6.1]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.1
+[0.6.0]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.0
