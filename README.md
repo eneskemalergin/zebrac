@@ -110,9 +110,9 @@ All runs share zebrac's standard input, warmups included. The first run that rea
 
 `major_faults` drops out of the printed tables only if every command reported zero. JSON always keeps it. Each metric gets mean, σ, min, max, quartiles, and an outlier count. With two or more commands, each command keeps its own samples and summary. Later tables show the signed change in their mean relative to the first command: `+N%` means more of that measurement and `-N%` means less. Only wall time maps directly to slower or faster. The percentage does not include an uncertainty range or warning mark. If any command has fewer than two samples, every table shows `n/a` for that metric. A first-command mean that is zero or nearly zero also shows `n/a`.
 
-For `n` sorted samples, median and quartiles select existing values without interpolation. Using zero-based indexes and integer division, median selects `n / 2`, `q1` selects `n / 4`, and `q3` selects `n - n / 4`. For fewer than four samples, `q3` selects the last value instead. An even sample count uses the upper-middle value as median: `[10, 20, 30, 40]` gives `q1 = 20`, `median = 30`, and `q3 = 40`. Standard deviation uses the sample formula with divisor `n - 1` for two or more samples.
+For `n` sorted samples, `q1` and `q3` are the values at positions `n / 4` and `n - 1 - n / 4`, counted from zero with integer division. The median is the middle value; an even count takes the midpoint of the two middle values, rounded down. `[10, 20, 30, 40]` gives `q1 = 20`, `median = 25`, and `q3 = 30`. Outliers lie more than 1.5 times `q3 - q1` outside the quartiles; they are counted, never removed. Standard deviation uses the sample formula with divisor `n - 1`.
 
-One sample cannot estimate spread. The table and JSON still report zero standard deviation for one sample as a convention, not evidence of no variation, and a note on stderr says so. A zero outlier count in a small sample does not establish stability.
+One sample cannot estimate spread. The table shows `n/a` for it, `std_dev` in the JSON is 0, and a note on stderr says so. A zero outlier count in a small sample does not establish stability.
 
 Zebrac starts your program directly without `/bin/sh`. Paths with spaces need quoting ([below](#quoting)).
 
@@ -160,7 +160,7 @@ No `$VAR`, backticks, globs, pipes, or redirects.
 
 `--json` writes summaries to `zebrac-results.json` by default. When it comes before the command, use `--json -- './myapp'` so the command is not mistaken for a path. zebrac refuses a path that names a program. Use `--json=path` when the path starts with `-`.
 
-Zebrac finishes the JSON in the destination directory before it replaces the requested path. If writing fails, an existing regular file stays unchanged. A successful replacement keeps that file's permissions. The destination path itself is replaced, so a symlink at that path is not followed.
+Zebrac checks the destination before the first run, so a mistyped path costs no benchmark. It finishes the JSON in the destination directory before it replaces the requested path. If writing fails, an existing regular file stays unchanged. A successful replacement keeps that file's permissions. The destination path itself is replaced, so a symlink at that path is not followed.
 
 The CLI table scales numbers (ms, KB) and can compare runs with a delta column. JSON keeps raw units (nanoseconds, bytes, counts) and does not store which command was the baseline or any compare %. It always includes `major_faults` even when the table hid that row. Under `-f`, JSON has `failed_sample_count`; the table shows `(N runs, M failed)` when M > 0.
 

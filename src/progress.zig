@@ -1,4 +1,8 @@
-//! Progress bar on stderr while samples run.
+//! Draws the progress bar on stderr between complete rounds.
+//!
+//! The bar moves in half-column steps, and every draw clears the row first. A row is
+//! never wider than the terminal; one too narrow for the smallest row gets none.
+//! The buffer has a fixed size and lives in memory that no measured program inherits.
 
 const std = @import("std");
 const Io = std.Io;
@@ -94,7 +98,6 @@ const ColorCodes = struct {
                 .white = "",
                 .cyan = "",
                 .reset = "",
-                // CR alone leaves junk on the line; clear the row first. Bar on stderr, table on stdout.
                 .erase_line = "\x1b[2K\r",
             },
         };
@@ -115,8 +118,6 @@ const BarLayout = struct {
     }
 };
 
-// Half-column steps so the bar can move smoothly between full blocks.
-// Clamp at 100% so empty_bars can't underflow.
 fn computeBarLayout(bar_width: usize, current: u64, estimate: u64) BarLayout {
     if (bar_width == 0) {
         return .{

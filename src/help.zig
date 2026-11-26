@@ -1,4 +1,8 @@
-//! Owns zebrac's version, CLI help text, sample limits, and run notes.
+//! Owns zebrac's version, help text, sample limits, and run notes.
+//!
+//! Help goes to stdout, and notes go to stderr. Checks at compile time keep every help
+//! line within the wrap width, and keep the sample cap and the nine metric names in the
+//! text equal to those in the code.
 
 const std = @import("std");
 
@@ -7,8 +11,7 @@ pub const version = "0.6.4";
 pub const max_samples_cap: u64 = 10_000;
 const wrap_width: usize = 78;
 
-pub const one_sample_note =
-    "one sample per command; it cannot show spread, so ± 0 does not mean the runs agree";
+pub const one_sample_note = "one sample per command; it cannot show spread";
 
 pub const SampleLimitsError = error{
     MinSamplesZero,
@@ -164,8 +167,8 @@ const usage_rest =
     \\  not by itself mean better or worse. The percentage has no uncertainty
     \\  range or warning mark. If any command has fewer than two samples, all
     \\  tables show n/a. A baseline mean near zero also shows n/a.
-    \\  One sample cannot estimate spread. Its displayed standard deviation
-    \\  is still zero by convention, not evidence of no variation.
+    \\  One sample cannot estimate spread. The table shows n/a for it, and
+    \\  std_dev in the JSON is 0.
     \\
     \\Environment:
     \\  NO_COLOR          if set (even empty), disables color in auto mode

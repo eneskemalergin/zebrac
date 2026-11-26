@@ -1,4 +1,13 @@
-//! Spawn commands, collect samples, print stats or JSON.
+//! Runs the commands, collects one sample per execution, and writes the results.
+//!
+//! Every program starts directly, without a shell. Wall time begins before the spawn,
+//! so fork and exec belong to it, and ends when wait4 returns. Each sample opens its own
+//! group of five CPU counters.
+//! Samples, saved stderr, and the progress buffer live in mappings that no child
+//! inherits, and summaries are computed after the last program has ended. zebrac's own
+//! memory therefore does not reach a measured program.
+//! Stored values are raw: nanoseconds, bytes, and counts. The table goes to stdout;
+//! progress, notes, and errors go to stderr. Linux only.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,6 +33,8 @@ const perf_ioctl_skip_limit_max: u32 = 1024;
 const perf_read_total_time_enabled: u64 = 1 << 0;
 const perf_read_total_time_running: u64 = 1 << 1;
 var sigchld_notification_fd: std.atomic.Value(fd_t) = .init(-1);
+
+// --- Collection memory ---
 
 const DontForkMapping = struct {
     memory: []align(std.heap.page_size_min) u8,
@@ -74,8 +85,6 @@ const DontForkMapping = struct {
         const memory = try map_fn(context, mapped_len);
         errdefer unmap_fn(context, memory);
 
-        // The child must never inherit a page from this mapping. Apply the
-        // advice before the parent writes any collection data into it.
         try advise_fn(context, memory);
         return .{ .memory = memory };
     }
@@ -115,8 +124,6 @@ const CollectionStorage = struct {
 
         var failure_capture: ?DontForkMapping = null;
         if (allow_failures) {
-            // Each command can retain its first failure. One final slot is
-            // shared scratch after a command has retained that text.
             const capture_slots = std.math.add(usize, command_count, 1) catch
                 return error.CollectionSizeOverflow;
             const capture_bytes = try checkedBytes(capture_slots, max_stderr_bytes);
@@ -158,6 +165,8 @@ const CollectionStorage = struct {
         };
     }
 };
+
+// --- Commands and samples ---
 
 const PerfMeasurement = struct {
     name: []const u8,
@@ -224,6 +233,8 @@ const Sample = struct {
     }
 };
 
+// --- Table layout and numbers ---
+
 const ColorMode = enum {
     auto,
     never,
@@ -270,7 +281,7 @@ const TableLayout = struct {
             if (!meta.hide_when_all_commands_are_zero or show_major_faults) {
                 layout.name_w = @max(layout.name_w, row_indent + field.name.len);
                 layout.mean_w = @max(layout.mean_w, measureUnit(&unit_buf, m.mean, m.unit));
-                layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, m.std_dev, m.unit));
+                layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, m.shownSpread(), m.unit));
                 layout.min_w = @max(layout.min_w, measureUnit(&unit_buf, @floatFromInt(m.min), m.unit));
                 layout.max_w = @max(layout.max_w, measureUnit(&unit_buf, @floatFromInt(m.max), m.unit));
                 layout.outlier_w = @max(
@@ -439,17 +450,18 @@ const ns_unit_thresholds = [_]ScaleThreshold{
     .{ .min = unitScaleMin(60.0 * 1_000_000_000), .div = 60.0 * 1_000_000_000, .ns_suffix = "m" },
     .{ .min = unitScaleMin(1_000_000_000.0), .div = 1_000_000_000.0, .ns_suffix = "s" },
     .{ .min = unitScaleMin(1_000_000.0), .div = 1_000_000.0, .ns_suffix = "ms" },
-    .{ .min = 1_000.0, .div = 1_000.0, .ns_suffix = "µs" },
+    .{ .min = unitScaleMin(1_000.0), .div = 1_000.0, .ns_suffix = "µs" },
 };
 
 const qty_unit_thresholds = [_]ScaleThreshold{
     .{ .min = unitScaleMin(1_000_000_000_000.0), .div = 1_000_000_000_000.0, .count_suffix = "T", .byte_suffix = "TB" },
     .{ .min = unitScaleMin(1_000_000_000.0), .div = 1_000_000_000.0, .count_suffix = "G", .byte_suffix = "GB" },
     .{ .min = unitScaleMin(1_000_000.0), .div = 1_000_000.0, .count_suffix = "M", .byte_suffix = "MB" },
-    .{ .min = 1_000.0, .div = 1_000.0, .count_suffix = "K", .byte_suffix = "KB" },
+    .{ .min = unitScaleMin(1_000.0), .div = 1_000.0, .count_suffix = "K", .byte_suffix = "KB" },
 };
 
 fn scaleUnit(x: f64, unit: Measurement.Unit) UnitScaled {
+    if (!std.math.isFinite(x)) return .{ .val = x, .suffix = plain_unit_suffix };
     if (unit == .nanoseconds) {
         for (ns_unit_thresholds) |t| {
             if (x >= t.min) return .{ .val = x / t.div, .suffix = t.ns_suffix };
@@ -516,6 +528,8 @@ fn formatOutlierLine(buf: *[32]u8, count: u64, sample_count: u64) ![]const u8 {
     return w.buffered();
 }
 
+// --- Resource usage ---
+
 const SampleResourceUsage = struct {
     peak_rss: u64,
     minor_faults: u64,
@@ -558,9 +572,6 @@ comptime {
 fn sampleResourceUsage(rus: process.Child.ResourceUsageStatistics) error{MissingResourceUsage}!SampleResourceUsage {
     const ru = rus.rusage orelse return error.MissingResourceUsage;
     if (builtin.cpu.arch == .x86) {
-        // Linux i386 wait4 writes two 32-bit values in each timeval. Zig
-        // 0.16's typed rusage uses a 64-bit usec field, which moves these
-        // fields. Read the bytes written by the kernel with the i386 layout.
         const x86_ru: *const X86KernelRusage = @ptrCast(&ru);
         const peak_rss_kib: u64 = @intCast(@max(x86_ru.maxrss, 0));
         return .{
@@ -575,6 +586,8 @@ fn sampleResourceUsage(rus: process.Child.ResourceUsageStatistics) error{Missing
         .major_faults = @intCast(@max(ru.majflt, 0)),
     };
 }
+
+// --- Comparison cells ---
 
 fn measureDelta(
     buf: *[64]u8,
@@ -688,6 +701,8 @@ fn writeDelta(
     vis.* = col_start + visibleLen(text);
 }
 
+// --- Options and limits ---
+
 fn jsonPathFromEqualsArg(arg: []const u8) ?[]const u8 {
     const prefix = "--json=";
     if (!std.mem.startsWith(u8, arg, prefix)) return null;
@@ -750,6 +765,8 @@ fn exitSampleLimitError(err: help.SampleLimitsError) noreturn {
     std.debug.print("error: {s}\n", .{help.errorMessage(err)});
     process.exit(1);
 }
+
+// --- Results table ---
 
 fn printCommandResults(
     stdout_w: *Io.Writer,
@@ -862,7 +879,10 @@ fn appendCommandOperand(
     });
 }
 
+// --- Run notes ---
+
 const outlier_rate_threshold_percent: f64 = 10.0;
+const outlier_min_samples: u64 = 2;
 const outlier_note_min_metrics: u32 = 2;
 
 fn metricOutlierRatePercent(count: u64, sample_count: u64) f64 {
@@ -870,7 +890,7 @@ fn metricOutlierRatePercent(count: u64, sample_count: u64) f64 {
 }
 
 fn metricExceedsOutlierRateThreshold(meas: Measurement) bool {
-    if (meas.sample_count == 0) return false;
+    if (meas.sample_count == 0 or meas.outlier_count < outlier_min_samples) return false;
     return metricOutlierRatePercent(meas.outlier_count, meas.sample_count) >=
         outlier_rate_threshold_percent;
 }
@@ -900,6 +920,8 @@ fn everyCommandHasOneSample(commands: []const Command) bool {
     return commands.len > 0;
 }
 
+// --- Command order ---
+
 const CommandBenchmarkConfig = struct {
     min_samples: u64,
     max_samples: u64,
@@ -909,11 +931,6 @@ const CommandBenchmarkConfig = struct {
     child_exit_notifier: ?*ChildExitNotifier,
 };
 
-// A block runs every rotation of one circular order. That gives each command
-// every position once, and makes one round end with the command that starts the
-// next. The odd and even circle sets cover every way one command can follow a
-// different command equally. Round boundaries supply the same-command pairs.
-// Orders are calculated when needed and are never stored.
 const CommandRoundOrder = struct {
     command_count: usize,
     cycle_index: u128,
@@ -1079,6 +1096,8 @@ fn mapAlternatingPathToPairing(
     return addModulo(matching_index, pair_index, circle_count);
 }
 
+// --- Sampling ---
+
 const PerfFdReadError = std.posix.ReadError || error{ShortPerfRead};
 
 const PerfReadFailure = struct {
@@ -1190,8 +1209,6 @@ fn runMeasuredSample(
     if (child_exit_notifier) |notifier|
         notifier.prepare() catch return error.TargetWaitFailed;
 
-    // This is the public wall-time start point. It remains before spawn so
-    // fork and exec stay part of the sample.
     const start: Io.Timestamp = .now(io, .awake);
     var child = spawnMeasuredTarget(io, argv, stderr_capture != null) catch |err| {
         if (bar) |b| b.clear() catch {};
@@ -1524,6 +1541,8 @@ fn benchmarkCommands(
     }
 }
 
+// --- JSON destination ---
+
 fn jsonFileErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.AccessDenied, error.PermissionDenied => "access denied",
@@ -1532,6 +1551,7 @@ fn jsonFileErrorMessage(err: anyerror) []const u8 {
         error.ReadOnlyFileSystem => "the file system is read-only",
         error.FileNotFound => "the path or a parent directory does not exist",
         error.NotDir => "a path component is not a directory",
+        error.IsDir => "the path is a directory",
         error.PathAlreadyExists => "the destination cannot be replaced",
         error.SymLinkLoop => "a path component contains a symbolic-link loop",
         error.NameTooLong => "the path is too long",
@@ -1554,8 +1574,6 @@ fn reportJsonFileError(path: []const u8, err: anyerror) void {
     });
 }
 
-// `--json ./app` reads the program as the output path. An executable file that starts
-// with '{' is an earlier result on a file system that marks every file executable.
 fn replacesProgram(io: Io, dir: Io.Dir, path: []const u8) bool {
     const stat = dir.statFile(io, path, .{}) catch return false;
     if (stat.kind != .file or stat.permissions.toMode() & 0o111 == 0) return false;
@@ -1566,6 +1584,16 @@ fn replacesProgram(io: Io, dir: Io.Dir, path: []const u8) bool {
     return length == 0 or first[0] != '{';
 }
 
+fn checkJsonDestination(io: Io, dir: Io.Dir, path: []const u8) !void {
+    if (path.len == 0) return error.FileNotFound;
+    if (path[path.len - 1] == '/') return error.IsDir;
+    if (dir.statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .directory) return error.IsDir;
+    } else |err| if (err != error.FileNotFound) return err;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    try dir.access(io, parent, .{ .write = true, .execute = true });
+}
+
 fn existingJsonFilePermissions(io: Io, path: []const u8) !?Io.File.Permissions {
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -1573,6 +1601,8 @@ fn existingJsonFilePermissions(io: Io, path: []const u8) !?Io.File.Permissions {
     };
     return if (stat.kind == .file) stat.permissions else null;
 }
+
+// --- Command line ---
 
 fn reportUnhandledCliError(err: anyerror) void {
     switch (err) {
@@ -1732,6 +1762,13 @@ fn runMain(init: process.Init) !void {
             process.exit(1);
         }
     }
+    if (json_path) |path| {
+        checkJsonDestination(io, .cwd(), path) catch |err| {
+            @branchHint(.cold);
+            reportJsonFileError(path, err);
+            process.exit(1);
+        };
+    }
 
     var run_notes: std.ArrayList([]const u8) = .empty;
     if (max_samples_clamped_from) |requested| {
@@ -1831,10 +1868,8 @@ fn runMain(init: process.Init) !void {
         stderr_w,
     );
 
-    // Notes are advice: a stream that cannot take them does not cost the results.
     writeAllowedFailureNotes(stderr_w, commands.items) catch {};
 
-    // Sorting can use ordinary arena memory now because no target remains.
     const sort_scratch = try arena.alloc(Sample, @intCast(max_samples));
     for (commands.items) |*command| {
         command.measurements = Measurement.summarizeAll(
@@ -1881,7 +1916,6 @@ fn runMain(init: process.Init) !void {
 
     help.printRunNotes(stderr_w, run_notes.items) catch {};
 
-    // The JSON is written even when the table cannot be printed.
     const table_result = printCommandResults(stdout_w, terminal, commands.items);
 
     if (json_path) |path| {
@@ -1939,6 +1973,8 @@ pub fn main(init: process.Init) void {
     };
 }
 
+// --- JSON output ---
+
 const json_schema_version = 1;
 
 const JsonRunConfig = struct {
@@ -1950,8 +1986,6 @@ const JsonRunConfig = struct {
     allow_failures: bool,
 };
 
-// A JSON string holds Unicode text only. The arguments are pieces of the command
-// text cut at ASCII bytes, so valid command text makes every argument valid.
 fn firstCommandWithoutJsonText(commands: []const Command) ?usize {
     for (commands, 0..) |command, command_index| {
         if (!std.unicode.utf8ValidateSlice(command.raw_cmd)) return command_index;
@@ -2023,6 +2057,8 @@ fn writeJsonMeasurement(s: *std.json.Stringify, m: Measurement) !void {
     try s.write(@tagName(m.unit));
     try s.endObject();
 }
+
+// --- Stderr capture and child waits ---
 
 const StderrCapture = struct {
     bytes: []const u8,
@@ -2173,8 +2209,6 @@ const FcntlError = error{FcntlFailed};
 const PidfdError = error{PidfdOpenFailed};
 const ChildExitNotifierError = error{ChildExitNotifierFailed};
 
-// Kernels without pidfd support cannot put the direct child in poll. SIGCHLD
-// writes one byte here instead. The child's pipe copies close when it calls exec.
 fn notifyChildExit(_: std.os.linux.SIG) callconv(.c) void {
     const fd = sigchld_notification_fd.load(.monotonic);
     if (fd == -1) return;
@@ -2287,8 +2321,6 @@ fn wait4Child(
     }
 }
 
-// Under -f, poll blocks until stderr changes. The parent does not spin while
-// the target runs. wait4 records the end time before any post-exit drain.
 fn waitChildAndDrainStderr(
     io: Io,
     child: *process.Child,
@@ -2426,6 +2458,8 @@ fn writeAllowedFailureNotes(w: *Io.Writer, commands: []const Command) !void {
     }
     try w.flush();
 }
+
+// --- CPU counters ---
 
 const PerfSampleResetError = error{
     BadLeaderFd,
@@ -2684,12 +2718,13 @@ fn perfCounterValue(result: PerfCounterRead) error{ NotScheduled, Multiplexed }!
 }
 
 fn readPerfFd(fd: fd_t) PerfFdReadError!PerfCounterRead {
-    // The three read fields stay u64 on supported 32-bit x86.
     var result: PerfCounterRead = undefined;
     const n = try std.posix.read(fd, std.mem.asBytes(&result));
     if (n != @sizeOf(PerfCounterRead)) return error.ShortPerfRead;
     return result;
 }
+
+// --- Statistics ---
 
 const Measurement = struct {
     q1: u64,
@@ -2708,6 +2743,10 @@ const Measurement = struct {
         bytes,
         count,
     };
+
+    fn shownSpread(self: Measurement) f64 {
+        return if (self.sample_count < 2) std.math.nan(f64) else self.std_dev;
+    }
 
     const StatsError = error{
         NoSamples,
@@ -2733,7 +2772,6 @@ const Measurement = struct {
         return out;
     }
 
-    // Sort a copy; leave the original sample list in run order.
     fn summarizeField(
         samples: []const Sample,
         work: []Sample,
@@ -2766,11 +2804,11 @@ const Measurement = struct {
             std_dev = @sqrt(std_dev);
         }
 
+        const last = work_slice.len - 1;
         const q1 = @field(work_slice[work_slice.len / 4], field);
-        const q3 = if (work_slice.len < 4)
-            @field(work_slice[work_slice.len - 1], field)
-        else
-            @field(work_slice[work_slice.len - work_slice.len / 4], field);
+        const q3 = @field(work_slice[last - work_slice.len / 4], field);
+        const middle_low = @field(work_slice[last / 2], field);
+        const middle_high = @field(work_slice[work_slice.len / 2], field);
         var outlier_count: u64 = 0;
         const iqr: f64 = @floatFromInt(q3 - q1);
         const low_fence = @as(f64, @floatFromInt(q1)) - 1.5 * iqr;
@@ -2781,7 +2819,7 @@ const Measurement = struct {
         }
         return .{
             .q1 = q1,
-            .median = @field(work_slice[work_slice.len / 2], field),
+            .median = middle_low + (middle_high - middle_low) / 2,
             .q3 = q3,
             .mean = mean,
             .min = min,
@@ -2793,6 +2831,8 @@ const Measurement = struct {
         };
     }
 };
+
+// --- Table rows ---
 
 fn printMeasurement(
     terminal: Io.Terminal,
@@ -2817,7 +2857,7 @@ fn printMeasurement(
     try writeUnitAligned(terminal, w, &vis, .right, layout.meanSepVis(), m.mean, m.unit, .bright_green, color_enabled, &unit_buf);
     try w.writeAll(sep_mean);
     vis = layout.meanSepVis() + visibleLen(sep_mean);
-    try writeUnitAligned(terminal, w, &vis, .left, 0, m.std_dev, m.unit, .green, color_enabled, &unit_buf);
+    try writeUnitAligned(terminal, w, &vis, .left, 0, m.shownSpread(), m.unit, .green, color_enabled, &unit_buf);
     try TableLayout.padVis(w, &vis, layout.stdColEndVis());
 
     try TableLayout.gap(w, &vis);
@@ -2864,9 +2904,9 @@ fn printNum3SigFigs(w: *std.Io.Writer, num: f64) !void {
         try w.writeAll("n/a");
         return;
     }
-    if (num >= 100) {
+    if (num >= 99.95) {
         try w.print("{d:.0}", .{num});
-    } else if (num >= 10) {
+    } else if (num >= 9.995) {
         try w.print("{d:.1}", .{num});
     } else {
         try w.print("{d:.2}", .{num});
@@ -2925,6 +2965,25 @@ fn expectScaledDisplay(x: f64, unit: Measurement.Unit, want: []const u8) !void {
     try printNum3SigFigs(&w, s.val);
     try w.writeAll(s.suffix);
     try std.testing.expectEqualStrings(want, w.buffered());
+}
+
+test "[edge] - [table values]: a value that rounds up keeps three digits" {
+    const cases = [_]struct { x: f64, unit: Measurement.Unit, want: []const u8 }{
+        .{ .x = 9_994_999, .unit = .nanoseconds, .want = "9.99ms" },
+        .{ .x = 9_995_000, .unit = .nanoseconds, .want = "10.0ms" },
+        .{ .x = 9_999_999, .unit = .nanoseconds, .want = "10.0ms" },
+        .{ .x = 99_949_999, .unit = .nanoseconds, .want = "99.9ms" },
+        .{ .x = 99_950_000, .unit = .nanoseconds, .want = "100ms" },
+        .{ .x = 999_499_999, .unit = .nanoseconds, .want = "999ms" },
+        .{ .x = 999_500_000, .unit = .nanoseconds, .want = "1.00s" },
+        .{ .x = 9.996, .unit = .count, .want = "10.0" },
+        .{ .x = 99.96, .unit = .count, .want = "100" },
+        .{ .x = 9_996_000, .unit = .bytes, .want = "10.0MB" },
+        .{ .x = 999.4, .unit = .count, .want = "999" },
+        .{ .x = 999.5, .unit = .count, .want = "1.00K" },
+        .{ .x = 999.7, .unit = .nanoseconds, .want = "1.00µs" },
+    };
+    for (cases) |c| try expectScaledDisplay(c.x, c.unit, c.want);
 }
 
 fn commandWithOnlyWallOutlierPct(sample_count: u64, outlier_count: u64) Command {
@@ -3393,7 +3452,6 @@ test "[failure] - [JSON v1]: finds the first command whose text is not UTF-8" {
         .{ .commands = &.{ "/bin/true", "/bin/true 'caf\xc3\xa9'" }, .want = null },
         .{ .commands = &.{ "/bin/true", "/bin/true \xff" }, .want = 1 },
         .{ .commands = &.{ "/bin/\xc3", "/bin/true \xff" }, .want = 0 },
-        // The arguments join into valid text, but the command text is not valid.
         .{ .commands = &.{"/bin/true \xc3''\xa9"}, .want = 0 },
         .{ .commands = &.{"/bin/true \xc0\xaf"}, .want = 0 },
         .{ .commands = &.{"/bin/true \xed\xa0\x80"}, .want = 0 },
@@ -3456,6 +3514,33 @@ test "[failure] - [JSON output]: stops on a failed write and explains file error
     try std.testing.expectEqualStrings("the write failed", jsonFileErrorMessage(error.WriteFailed));
 }
 
+test "[integration] - [JSON path]: finds a destination that cannot work" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "folder", .default_dir);
+    try tmp.dir.symLink(io, "folder", "folder-link", .{});
+    const file = try tmp.dir.createFile(io, "file", .{});
+    file.close(io);
+
+    for ([_][]const u8{ "new.json", "file", "folder/new.json", "folder-link/new.json", "folder-link" }) |path| {
+        try checkJsonDestination(io, tmp.dir, path);
+    }
+    const refused = [_]struct { path: []const u8, want: anyerror }{
+        .{ .path = "", .want = error.FileNotFound },
+        .{ .path = "folder", .want = error.IsDir },
+        .{ .path = "folder/", .want = error.IsDir },
+        .{ .path = "missing/", .want = error.IsDir },
+        .{ .path = "missing/new.json", .want = error.FileNotFound },
+        .{ .path = "file/new.json", .want = error.NotDir },
+    };
+    for (refused) |case| {
+        try std.testing.expectError(case.want, checkJsonDestination(io, tmp.dir, case.path));
+    }
+}
+
 test "[integration] - [JSON path]: recognizes a program that the output would replace" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -3491,8 +3576,13 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
     try std.testing.expectEqualStrings("99 (n/a)", try formatOutlierLine(&buf, 99, 0));
 
     var meas = testMeasurement(.count);
-    meas.sample_count = 10;
+    meas.sample_count = 5;
     meas.outlier_count = 1;
+    try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
+    meas.sample_count = 21;
+    meas.outlier_count = 2;
+    try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
+    meas.sample_count = 20;
     try std.testing.expect(metricExceedsOutlierRateThreshold(meas));
     const all_high = measurementsFill(meas);
     try std.testing.expect(measurementsTriggerOutlierNote(all_high));
@@ -3500,7 +3590,7 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
     meas.outlier_count = 0;
     try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
 
-    const single_at_threshold = commandWithOnlyWallOutlierPct(10, 1);
+    const single_at_threshold = commandWithOnlyWallOutlierPct(20, 2);
     try std.testing.expect(metricExceedsOutlierRateThreshold(single_at_threshold.measurements.wall_time));
     try std.testing.expect(!measurementsTriggerOutlierNote(single_at_threshold.measurements));
     try std.testing.expect(!anyCommandTriggersOutlierNote(&.{single_at_threshold}));
@@ -3510,16 +3600,16 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
     try std.testing.expect(!measurementsTriggerOutlierNote(single_high_rate.measurements));
 
     var wall = testMeasurement(.nanoseconds);
-    wall.sample_count = 10;
-    wall.outlier_count = 1;
+    wall.sample_count = 20;
+    wall.outlier_count = 2;
     var rss = testMeasurement(.bytes);
-    rss.sample_count = 10;
-    rss.outlier_count = 1;
+    rss.sample_count = 20;
+    rss.outlier_count = 2;
     const two_at_threshold = measurementsFromParts(wall, rss, testMeasurement(.count));
     try std.testing.expect(measurementsTriggerOutlierNote(two_at_threshold));
 
-    wall.outlier_count = 2;
-    rss.outlier_count = 2;
+    wall.outlier_count = 4;
+    rss.outlier_count = 4;
     const two_high = measurementsFromParts(wall, rss, testMeasurement(.count));
     try std.testing.expect(measurementsTriggerOutlierNote(two_high));
     try std.testing.expect(anyCommandTriggersOutlierNote(&.{
@@ -4183,7 +4273,7 @@ test "[unit] - [metric summary]: calculates values without changing samples" {
         const m = try Measurement.summarizeField(&samples, &scratch, "wall_time", .nanoseconds);
         try std.testing.expectEqual(@as(u64, 10), m.min);
         try std.testing.expectEqual(@as(u64, 40), m.max);
-        try std.testing.expectEqual(@as(u64, 30), m.median);
+        try std.testing.expectEqual(@as(u64, 25), m.median);
         try std.testing.expectApproxEqAbs(@as(f64, 25), m.mean, 0.001);
         try std.testing.expectEqual(@as(u64, 30), samples[0].wall_time);
     }
@@ -4197,11 +4287,15 @@ test "[unit] - [metric summary]: calculates values without changing samples" {
         std_dev_zero: bool,
     }{
         .{ .values = &.{42}, .q1 = 42, .median = 42, .q3 = 42, .outliers = 0, .std_dev_zero = true },
-        .{ .values = &.{ 200, 100 }, .q1 = 100, .median = 200, .q3 = 200, .outliers = 0, .std_dev_zero = false },
+        .{ .values = &.{ 200, 100 }, .q1 = 100, .median = 150, .q3 = 200, .outliers = 0, .std_dev_zero = false },
         .{ .values = &.{ 300, 100, 200 }, .q1 = 100, .median = 200, .q3 = 300, .outliers = 0, .std_dev_zero = false },
-        .{ .values = &.{ 400, 100, 300, 200 }, .q1 = 200, .median = 300, .q3 = 400, .outliers = 0, .std_dev_zero = false },
+        .{ .values = &.{ 400, 100, 300, 200 }, .q1 = 200, .median = 250, .q3 = 300, .outliers = 0, .std_dev_zero = false },
         .{ .values = &.{ 100, 100, 100 }, .q1 = 100, .median = 100, .q3 = 100, .outliers = 0, .std_dev_zero = true },
-        .{ .values = &.{ 12, 1, 100, 6, 3, 9, 4, 11, 2, 8, 5, 10, 7 }, .q1 = 4, .median = 7, .q3 = 11, .outliers = 1, .std_dev_zero = false },
+        .{ .values = &.{ 12, 1, 100, 6, 3, 9, 4, 11, 2, 8, 5, 10, 7 }, .q1 = 4, .median = 7, .q3 = 10, .outliers = 1, .std_dev_zero = false },
+        .{ .values = &.{ 1, 100, 1, 1, 1 }, .q1 = 1, .median = 1, .q3 = 1, .outliers = 1, .std_dev_zero = false },
+        .{ .values = &.{ 1, 90, 100, 100, 101, 102 }, .q1 = 90, .median = 100, .q3 = 101, .outliers = 1, .std_dev_zero = false },
+        .{ .values = &.{ 4, 1 }, .q1 = 1, .median = 2, .q3 = 4, .outliers = 0, .std_dev_zero = false },
+        .{ .values = &.{ std.math.maxInt(u64), std.math.maxInt(u64) - 3 }, .q1 = std.math.maxInt(u64) - 3, .median = std.math.maxInt(u64) - 2, .q3 = std.math.maxInt(u64), .outliers = 0, .std_dev_zero = false },
     };
     for (stat_cases) |c| {
         const m = try summarizeWallTime(c.values);
@@ -4221,7 +4315,7 @@ test "[unit] - [command summary]: covers every measurement field" {
     var scratch: [2]Sample = undefined;
     const m = try Measurement.summarizeAll(&samples, &scratch);
 
-    try std.testing.expectEqual(@as(u64, 30), m.minor_faults.median);
+    try std.testing.expectEqual(@as(u64, 20), m.minor_faults.median);
     try std.testing.expectEqual(@as(u64, 2), m.major_faults.max);
     try std.testing.expectEqual(Measurement.Unit.nanoseconds, m.wall_time.unit);
     try std.testing.expectEqual(Measurement.Unit.bytes, m.peak_rss.unit);
@@ -4608,7 +4702,7 @@ test "[unit] - [comparison table]: renders signed, zero, and unavailable deltas"
         false,
     );
     try std.testing.expectEqual(
-        @as(usize, 9),
+        @as(usize, 18),
         std.mem.count(u8, candidate_writer.buffered(), "n/a"),
     );
 
@@ -4664,14 +4758,14 @@ test "[unit] - [number formatting]: scales units and preserves table alignment" 
         try std.testing.expectEqualStrings("n/a", w.buffered());
     }
     try std.testing.expectEqual(@as(usize, 3), measureScaledValueVis(&buf, std.math.nan(f64)));
-    try std.testing.expectEqual(@as(usize, 5), measureUnit(&buf, std.math.inf(f64), .bytes));
+    try std.testing.expectEqual(@as(usize, 3), measureUnit(&buf, std.math.inf(f64), .bytes));
+    try std.testing.expectEqual(@as(usize, 3), measureUnit(&buf, std.math.nan(f64), .nanoseconds));
 }
 
 test "[fuzz] - [metric summary]: keeps bounds and counts valid" {
     try std.testing.fuzz({}, fuzzSummarizeField, .{});
 }
 
-// Synthetic summaries exercise rendering; they are not measured target results.
 fn reportMeasurementForTest(
     unit: Measurement.Unit,
     mean: f64,
@@ -4814,7 +4908,6 @@ fn reportCommandsForTest(name: []const u8, storage: *[3]Command) ![]Command {
     return storage[0..2];
 }
 
-// Exact complete reports with shared widths and no final-cell padding.
 const ExpectedReportsForTest = struct {
     const single =
         \\Benchmark 1 (100 runs): demo --mode alpha
@@ -4949,7 +5042,7 @@ const report_cases_for_test = [_]ReportColumnsForTest{
     .{ .name = "ab", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "three", .command_count = 3, .rows_per_command = 9, .delta = 66 },
     .{ .name = "single-wide", .command_count = 1, .rows_per_command = 8, .delta = null },
-    .{ .name = "1", .command_count = 2, .rows_per_command = 8 },
+    .{ .name = "1", .command_count = 2, .rows_per_command = 8, .minmax_separator = 40, .outliers = 51, .delta = 61 },
     .{ .name = "2", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "3", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "5", .command_count = 2, .rows_per_command = 9 },
@@ -5085,8 +5178,8 @@ test "[property] - [report output]: preserves columns and styling in twelve case
         try std.testing.expectEqualStrings(text, try stripReportStylingForTest(ansi_writer.buffered(), &stripped, case.delta != null));
         for (commands) |command| try std.testing.expect(std.mem.indexOf(u8, text, command.raw_cmd) != null);
         if (std.mem.eql(u8, case.name, "1")) {
-            try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, "n/a"));
-            try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, " ± 0.00"));
+            try std.testing.expectEqual(@as(usize, 32), std.mem.count(u8, text, "n/a"));
+            try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, " ± n/a"));
             try std.testing.expect(std.mem.indexOf(u8, text, "Benchmark 2 (1 run, 1 failed):") != null);
         }
         if (std.mem.eql(u8, case.name, "zero")) try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, "n/a"));

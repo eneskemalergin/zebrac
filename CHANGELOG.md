@@ -7,6 +7,20 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+### Changed
+
+- **Summaries**: median, upper quartile, and outlier count change for some sample counts, so compare them only between files of the same zebrac version.
+  - The median of an even number of samples is the midpoint of the two middle values. It was the upper one.
+  - The upper quartile mirrors the lower one. It was one position too high, and with 7 samples or fewer a slow run was never counted as an outlier.
+  - The outlier note, and the highlight in the table, need at least two outliers in a metric.
+  - The table shows `n/a` for the spread of one sample. The JSON keeps 0.
+
+- **Output path** (`--json`): zebrac checks it before the first run. A missing or unwritable folder, or a path that is a folder, was found only after the benchmark, and the results were lost.
+
+### Fixed
+
+- **Rounded values**: a value that rounds up keeps three digits, as in `10.0ms` and `1.00K`. Before, 9.996 ms showed as `10.00ms` and 999.7 as `1000`.
+
 ## [0.6.4] - 2026-10-17
 
 0.6.4 protects your programs and your results: `--json` no longer overwrites a program, and it writes its file even when something cannot be printed. What zebrac measures, how it summarizes the samples, and the JSON format are the same as in 0.6.3.
