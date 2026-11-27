@@ -75,7 +75,7 @@ const usage_rest =
     \\  command a file name instead, or open the file in every run:
     \\    zebrac "sh -c 'sha256sum < data.bin'"
     \\
-    \\  Two or more commands: first is the baseline, rest show delta %.
+    \\  Two or more commands: first is the baseline, rest show change.
     \\
     \\What gets measured (each measured run):
     \\  wall_time        elapsed time, nanoseconds
@@ -126,7 +126,7 @@ const usage_rest =
     \\Options:
     \\  Sampling:
     \\    -d, --duration <ms>      base sampling time [5000]
-    \\    -i, --min-samples <n>    minimum measured runs per command [5]
+    \\    -i, --min-samples <n>    minimum measured runs per command [6]
     \\    -a, --max-samples <n>    maximum measured runs per command [10000]
     \\    -w, --warmup <n>         unmeasured runs before sampling [3]
     \\
@@ -135,8 +135,8 @@ const usage_rest =
     \\    -q, --quiet              no progress bar or results table
     \\    --json [<path>]          write results JSON [zebrac-results.json]
     \\    --json=<path>            same as --json <path>
-    \\                             (summaries only; no compare deltas;
-    \\                             command text must be UTF-8)
+    \\                             (command text must be UTF-8)
+    \\    --samples                with --json: add every measured sample
     \\    -f, --allow-failures     keep sampling on non-zero exit
     \\
     \\  Operand separator:
@@ -158,15 +158,24 @@ const usage_rest =
     \\
     \\Comparison (two or more commands):
     \\  Each command keeps its own samples and summary. The first command is
-    \\  the baseline. Each later command shows the difference between its mean
-    \\  and the baseline mean as a signed percentage:
-    \\    +N%   higher mean; more of that measurement
-    \\    -N%   lower mean; less of that measurement
-    \\  For wall_time only, higher means slower and lower means faster. For
+    \\  the baseline. Each later command is compared with it inside every
+    \\  round, so a slow moment reaches both. The change is the typical ratio
+    \\  of the two values, as a signed percentage:
+    \\    +N%   more of that measurement
+    \\    -N%   less of that measurement
+    \\  It can differ from the ratio of the two printed means.
+    \\
+    \\  The 95% range tells how far to trust the change: about 95 of 100 such
+    \\  ranges hold the true change. A range that holds 0% shows no clear
+    \\  difference. It needs 6 samples, and it is not widened when several
+    \\  commands are compared.
+    \\
+    \\  For wall_time only, more means slower and less means faster. For
     \\  memory, faults, instructions, and hardware counters, the sign does
-    \\  not by itself mean better or worse. The percentage has no uncertainty
-    \\  range or warning mark. If any command has fewer than two samples, all
-    \\  tables show n/a. A baseline mean near zero also shows n/a.
+    \\  not by itself mean better or worse.
+    \\
+    \\  With fewer than two samples per command, all tables show n/a. So does
+    \\  a metric with a 0 in any round.
     \\  One sample cannot estimate spread. The table shows n/a for it, and
     \\  std_dev in the JSON is 0.
     \\
@@ -247,14 +256,15 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = "cover user-mode work only" },
         .{ .haystack = usage_text, .needle = "perf_event_paranoid" },
         .{ .haystack = usage_text, .needle = "--version" },
+        .{ .haystack = usage_text, .needle = "--samples" },
         .{ .haystack = usage_text, .needle = "NO_COLOR" },
         .{ .haystack = usage_text, .needle = "saved failure text prints before exit" },
         .{ .haystack = usage_text, .needle = "more of that measurement" },
         .{ .haystack = usage_text, .needle = "For wall_time only" },
-        .{ .haystack = usage_text, .needle = "no uncertainty" },
+        .{ .haystack = usage_text, .needle = "about 95 of 100 such\n  ranges hold the true change" },
         .{ .haystack = usage_text, .needle = "fewer than two samples" },
-        .{ .haystack = usage_text, .needle = "all\n  tables show n/a" },
-        .{ .haystack = usage_text, .needle = "baseline mean near zero" },
+        .{ .haystack = usage_text, .needle = "all tables show n/a" },
+        .{ .haystack = usage_text, .needle = "a metric with a 0 in any round" },
         .{ .haystack = usage_text, .needle = "One sample cannot estimate spread" },
         .{ .haystack = usage_text, .needle = "Pipes and redirects do not run" },
         .{ .haystack = usage_text, .needle = "zebrac --json -- './myapp'" },

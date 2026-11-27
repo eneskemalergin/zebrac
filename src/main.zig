@@ -18,6 +18,8 @@ const fd_t = std.posix.fd_t;
 const progress = @import("progress.zig");
 const argv_parse = @import("argv_parse.zig");
 const help = @import("help.zig");
+const round_change = @import("round_change.zig");
+const Change = round_change.Change;
 
 const max_stderr_bytes = 1024 * 1024;
 const stream_io_buf_len: usize = 1024;
@@ -26,7 +28,7 @@ const stderr_pipe_read_scratch: usize = 4096;
 const max_stderr_drain_per_poll: usize = max_stderr_bytes + stderr_pipe_read_scratch;
 const default_json_output_path = "zebrac-results.json";
 const default_duration_ms: u64 = 5000;
-const default_min_samples: u64 = 5;
+const default_min_samples: u64 = round_change.min_rounds_for_range;
 const default_warmup: usize = 3;
 const perf_ioctl_skip_limit_min: u32 = 32;
 const perf_ioctl_skip_limit_max: u32 = 1024;
@@ -195,6 +197,19 @@ const Command = struct {
     first_failure_stderr: ?StderrCapture = null,
     perf_setup_skip_count: u32 = 0,
     perf_setup_first_error: ?PerfSampleResetError = null,
+    changes: ?Changes = null,
+
+    const Changes = struct {
+        wall_time: ?Change = null,
+        peak_rss: ?Change = null,
+        minor_faults: ?Change = null,
+        major_faults: ?Change = null,
+        cpu_cycles: ?Change = null,
+        instructions: ?Change = null,
+        cache_references: ?Change = null,
+        cache_misses: ?Change = null,
+        branch_misses: ?Change = null,
+    };
 
     const Measurements = struct {
         wall_time: Measurement,
@@ -219,6 +234,7 @@ const Sample = struct {
     cache_references: u64,
     cache_misses: u64,
     branch_misses: u64,
+    exit_code: u64 = 0,
 
     fn lessThanContext(comptime field: []const u8) type {
         return struct {
@@ -252,13 +268,15 @@ const TableLayout = struct {
     std_w: usize,
     min_w: usize,
     max_w: usize,
-    outlier_w: usize,
-    delta_w: usize,
+    outlier_count_w: usize = 0,
+    outlier_share_w: usize = 0,
+    change_w: usize,
+    range_low_w: usize = 0,
 
     fn compute(
         measurements: Command.Measurements,
-        baseline: ?Command.Measurements,
-        with_delta: bool,
+        changes: ?Command.Changes,
+        with_change: bool,
         show_major_faults: bool,
         all_commands_have_two_samples: bool,
     ) TableLayout {
@@ -268,12 +286,11 @@ const TableLayout = struct {
             .std_w = visibleLen("σ"),
             .min_w = visibleLen("min"),
             .max_w = visibleLen("max"),
-            .outlier_w = visibleLen("outliers"),
-            .delta_w = if (with_delta) visibleLen("delta") else 0,
+            .change_w = if (with_change) visibleLen("change") else 0,
         };
         var unit_buf: [32]u8 = undefined;
         var outlier_buf: [32]u8 = undefined;
-        var delta_buf: [64]u8 = undefined;
+        var change_buf: [64]u8 = undefined;
 
         inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
             const m = @field(measurements, field.name);
@@ -284,18 +301,14 @@ const TableLayout = struct {
                 layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, m.shownSpread(), m.unit));
                 layout.min_w = @max(layout.min_w, measureUnit(&unit_buf, @floatFromInt(m.min), m.unit));
                 layout.max_w = @max(layout.max_w, measureUnit(&unit_buf, @floatFromInt(m.max), m.unit));
-                layout.outlier_w = @max(
-                    layout.outlier_w,
-                    measureOutlier(&outlier_buf, m.outlier_count, m.sample_count),
-                );
-                if (with_delta) {
-                    const first_m = if (baseline) |b| @field(b, field.name) else null;
-                    layout.delta_w = @max(layout.delta_w, measureDelta(
-                        &delta_buf,
-                        m,
-                        first_m,
-                        all_commands_have_two_samples,
-                    ));
+                layout.outlier_count_w = @max(layout.outlier_count_w, std.fmt.count("{d}", .{m.outlier_count}));
+                layout.outlier_share_w = @max(layout.outlier_share_w, outlierShareText(&outlier_buf, m).len);
+                if (with_change) {
+                    const cell = ChangeCell.of(m, changes, field.name, all_commands_have_two_samples);
+                    layout.change_w = @max(layout.change_w, visibleLen(cell.changeText(&change_buf)));
+                    if (cell.range()) |range| {
+                        layout.range_low_w = @max(layout.range_low_w, visibleLen(percentText(&change_buf, range.low)));
+                    }
                 }
             }
         }
@@ -307,19 +320,19 @@ const TableLayout = struct {
         show_major_faults: bool,
         all_commands_have_two_samples: bool,
     ) TableLayout {
-        const with_delta = commands.len >= 2;
+        const with_change = commands.len >= 2;
         var layout = compute(
             commands[0].measurements,
             null,
-            with_delta,
+            with_change,
             show_major_faults,
             all_commands_have_two_samples,
         );
         for (commands[1..]) |command| {
             const next = compute(
                 command.measurements,
-                commands[0].measurements,
-                with_delta,
+                command.changes,
+                with_change,
                 show_major_faults,
                 all_commands_have_two_samples,
             );
@@ -350,8 +363,24 @@ const TableLayout = struct {
         return self.minMaxColEndVis() + col_gap;
     }
 
-    fn deltaStartVis(self: TableLayout) usize {
-        return self.outlierStartVis() + self.outlier_w + col_gap;
+    fn outlierEndVis(self: TableLayout) usize {
+        return self.outlierStartVis() + @max("outliers".len, self.outlier_count_w + 1 + self.outlier_share_w);
+    }
+
+    fn outlierCountEndVis(self: TableLayout) usize {
+        return self.outlierEndVis() - self.outlier_share_w - 1;
+    }
+
+    fn changeEndVis(self: TableLayout) usize {
+        return self.outlierEndVis() + col_gap + self.change_w;
+    }
+
+    fn rangeStartVis(self: TableLayout) usize {
+        return self.changeEndVis() + col_gap;
+    }
+
+    fn rangeHeadingVis(self: TableLayout) usize {
+        return self.rangeStartVis() + (self.range_low_w -| ("95% range".len / 2 - 1));
     }
 
     fn padVis(w: *Io.Writer, vis: *usize, target: usize) !void {
@@ -371,7 +400,7 @@ const TableLayout = struct {
         try t.setColor(.reset);
     }
 
-    fn printHeader(w: *Io.Writer, t: Io.Terminal, layout: TableLayout, with_delta: bool) !void {
+    fn printHeader(w: *Io.Writer, t: Io.Terminal, layout: TableLayout, with_change: bool) !void {
         var vis: usize = 0;
         try w.splatByteAll(' ', row_indent);
         try w.writeAll("measurement");
@@ -402,15 +431,16 @@ const TableLayout = struct {
         try padVis(w, &vis, layout.minMaxColEndVis());
 
         try gap(w, &vis);
-        try padVis(w, &vis, layout.outlierStartVis());
+        try padVis(w, &vis, layout.outlierEndVis() - "outliers".len);
         try printStyledLabel(w, t, "outliers", &.{ .bold, .bright_yellow });
-        vis = layout.outlierStartVis() + "outliers".len;
+        vis = layout.outlierEndVis();
 
-        if (with_delta) {
-            try padVis(w, &vis, layout.outlierStartVis() + layout.outlier_w);
-            try gap(w, &vis);
-            try padVis(w, &vis, layout.deltaStartVis());
-            try printStyledLabel(w, t, "delta", &.{.bold});
+        if (with_change) {
+            try padVis(w, &vis, layout.changeEndVis() - "change".len);
+            try printStyledLabel(w, t, "change", &.{.bold});
+            vis = layout.changeEndVis();
+            try padVis(w, &vis, layout.rangeHeadingVis());
+            try printStyledLabel(w, t, "95% range", &.{.bold});
         }
         try w.writeAll("\n");
     }
@@ -495,13 +525,6 @@ fn measureUnit(buf: *[32]u8, x: f64, unit: Measurement.Unit) usize {
     return measureScaledValueVis(buf, s.val) + visibleLen(s.suffix);
 }
 
-fn measureOutlier(buf: *[32]u8, count: u64, sample_count: u64) usize {
-    const line = formatOutlierLine(buf, count, sample_count) catch return 0;
-    return visibleLen(line);
-}
-
-const delta_baseline_epsilon: f64 = 1e-9;
-
 const MeasurementFieldMeta = struct {
     unit: Measurement.Unit,
     hide_when_all_commands_are_zero: bool = false,
@@ -517,15 +540,10 @@ fn measurementFieldMeta(comptime field_name: []const u8) MeasurementFieldMeta {
     return .{ .unit = .count };
 }
 
-fn formatOutlierLine(buf: *[32]u8, count: u64, sample_count: u64) ![]const u8 {
-    var w = std.Io.Writer.fixed(buf);
-    if (sample_count == 0) {
-        try w.print("{d} (n/a)", .{count});
-        return w.buffered();
-    }
-    const pct = metricOutlierRatePercent(count, sample_count);
-    try w.print("{d} ({d:.0}%)", .{ count, pct });
-    return w.buffered();
+fn outlierShareText(buf: *[32]u8, m: Measurement) []const u8 {
+    if (m.sample_count == 0) return "(n/a)";
+    const percent = metricOutlierRatePercent(m.outlier_count, m.sample_count);
+    return std.fmt.bufPrint(buf, "({d:.0}%)", .{percent}) catch "(n/a)";
 }
 
 // --- Resource usage ---
@@ -589,51 +607,56 @@ fn sampleResourceUsage(rus: process.Child.ResourceUsageStatistics) error{Missing
 
 // --- Comparison cells ---
 
-fn measureDelta(
-    buf: *[64]u8,
-    m: Measurement,
-    first_m: ?Measurement,
-    all_commands_have_two_samples: bool,
-) usize {
-    var w = std.Io.Writer.fixed(buf);
-    writeDeltaPlain(&w, m, first_m, all_commands_have_two_samples) catch return 0;
-    return visibleLen(w.buffered());
-}
+const ChangeCell = union(enum) {
+    first: enum { zero, unavailable },
+    later: ?Change,
 
-fn writeDeltaPlain(
-    w: *Io.Writer,
-    m: Measurement,
-    first_m: ?Measurement,
-    all_commands_have_two_samples: bool,
-) !void {
-    if (!all_commands_have_two_samples) {
-        try w.writeAll("n/a");
-        return;
+    fn of(
+        m: Measurement,
+        changes: ?Command.Changes,
+        comptime field: []const u8,
+        all_commands_have_two_samples: bool,
+    ) ChangeCell {
+        if (changes) |list| return .{
+            .later = if (all_commands_have_two_samples) @field(list, field) else null,
+        };
+        const comparable = all_commands_have_two_samples and m.max > 0;
+        return .{ .first = if (comparable) .zero else .unavailable };
     }
-    if (first_m == null) {
-        if (@abs(m.mean) < delta_baseline_epsilon) {
-            try w.writeAll("n/a");
-        } else {
-            try w.writeAll("0%");
-        }
-        return;
+
+    fn isClear(self: ChangeCell) bool {
+        return switch (self) {
+            .first => false,
+            .later => |change| if (change) |c| c.isClear() else false,
+        };
     }
-    const f = first_m.?;
-    if (@abs(f.mean) < delta_baseline_epsilon) {
-        try w.writeAll("n/a");
-        return;
+
+    fn changeText(self: ChangeCell, buf: *[64]u8) []const u8 {
+        return switch (self) {
+            .first => |state| if (state == .zero) "0%" else "n/a",
+            .later => |change| if (change) |c| percentText(buf, c.center) else "n/a",
+        };
     }
-    const diff_mean_percent = (m.mean - f.mean) * 100 / f.mean;
-    var magnitude_buf: [64]u8 = undefined;
-    var magnitude_writer = Io.Writer.fixed(&magnitude_buf);
-    try magnitude_writer.print("{d:.1}", .{@abs(diff_mean_percent)});
-    const magnitude = magnitude_writer.buffered();
-    if (std.mem.eql(u8, magnitude, "0.0")) {
-        try w.writeAll("0%");
-        return;
+
+    fn range(self: ChangeCell) ?Change.Range {
+        return switch (self) {
+            .first => null,
+            .later => |change| if (change) |c| c.range else null,
+        };
     }
-    const sign: u8 = if (diff_mean_percent > 0) '+' else '-';
-    try w.print("{c}{s}%", .{ sign, magnitude });
+
+    fn lacksOnlyRange(self: ChangeCell) bool {
+        return switch (self) {
+            .first => false,
+            .later => |change| change != null and change.?.range == null,
+        };
+    }
+};
+
+fn percentText(buf: *[64]u8, fraction: f64) []const u8 {
+    const sign: u8 = if (fraction > 0) '+' else '-';
+    const text = std.fmt.bufPrint(buf, "{c}{d:.1}%", .{ sign, @abs(fraction) * 100 }) catch return "n/a";
+    return if (std.mem.eql(u8, text[1..], "0.0%")) "0%" else text;
 }
 
 const UnitAlign = enum { left, right };
@@ -680,25 +703,34 @@ fn writeUnitAligned(
     }
 }
 
-fn writeDelta(
+fn writeChange(
     w: *Io.Writer,
     terminal: Io.Terminal,
     vis: *usize,
     layout: TableLayout,
-    m: Measurement,
-    first_m: ?Measurement,
-    all_commands_have_two_samples: bool,
-    color_enabled: bool,
+    cell: ChangeCell,
 ) !void {
-    const col_start = layout.deltaStartVis();
     var buf: [64]u8 = undefined;
-    var plain = Io.Writer.fixed(&buf);
-    try writeDeltaPlain(&plain, m, first_m, all_commands_have_two_samples);
-    const text = plain.buffered();
-    if (color_enabled) try terminal.setColor(.dim);
-    try w.writeAll(text);
-    if (color_enabled) try terminal.setColor(.reset);
-    vis.* = col_start + visibleLen(text);
+    const change = cell.changeText(&buf);
+    try TableLayout.padVis(w, vis, layout.changeEndVis() - visibleLen(change));
+    try terminal.setColor(if (cell.isClear()) .bold else .dim);
+    try w.writeAll(change);
+    try terminal.setColor(.reset);
+    vis.* += visibleLen(change);
+    if (cell.range()) |range| {
+        const low = percentText(&buf, range.low);
+        try TableLayout.padVis(w, vis, layout.rangeStartVis() + layout.range_low_w - visibleLen(low));
+        try terminal.setColor(.dim);
+        try w.writeAll(low);
+        try w.writeAll(sep_minmax);
+        try w.writeAll(percentText(&buf, range.high));
+        try terminal.setColor(.reset);
+    } else if (cell.lacksOnlyRange()) {
+        try TableLayout.padVis(w, vis, layout.rangeStartVis());
+        try terminal.setColor(.dim);
+        try w.writeAll("n/a");
+        try terminal.setColor(.reset);
+    }
 }
 
 // --- Options and limits ---
@@ -745,6 +777,10 @@ fn maximumDurationMs(command_count: usize) u64 {
     return std.math.maxInt(u64) / std.time.ns_per_ms / count;
 }
 
+fn defaultMinSamples(max_samples: u64) u64 {
+    return std.math.clamp(max_samples, 1, default_min_samples);
+}
+
 const RunInputError = help.SampleLimitsError || error{
     MissingCommand,
     DurationTooLarge,
@@ -787,7 +823,7 @@ fn printCommandResults(
         show_major_faults,
         all_commands_have_two_samples,
     );
-    const with_delta = commands.len >= 2;
+    const with_change = commands.len >= 2;
     for (commands, 1..) |command, command_n| {
         const run_noun = if (command.sample_count == 1) "run" else "runs";
         try t.setColor(.bold);
@@ -805,14 +841,13 @@ fn printCommandResults(
         try t.setColor(.reset);
         try stdout_w.print(": {s}\n", .{command.raw_cmd});
 
-        const baseline: ?Command.Measurements = if (command_n == 1) null else commands[0].measurements;
         try printResultsTable(
             stdout_w,
             t,
             layout,
             command.measurements,
-            baseline,
-            with_delta,
+            command.changes,
+            with_change,
             show_major_faults,
             all_commands_have_two_samples,
         );
@@ -826,28 +861,38 @@ fn printResultsTable(
     terminal: Io.Terminal,
     layout: TableLayout,
     measurements: Command.Measurements,
-    baseline: ?Command.Measurements,
-    with_delta: bool,
+    changes: ?Command.Changes,
+    with_change: bool,
     show_major_faults: bool,
     all_commands_have_two_samples: bool,
 ) !void {
-    try TableLayout.printHeader(w, terminal, layout, with_delta);
+    try TableLayout.printHeader(w, terminal, layout, with_change);
     inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
         const m = @field(measurements, field.name);
         const meta = measurementFieldMeta(field.name);
         if (!meta.hide_when_all_commands_are_zero or show_major_faults) {
-            const first_m = if (baseline) |b| @as(?Measurement, @field(b, field.name)) else null;
-            try printMeasurement(
-                terminal,
-                layout,
-                m,
-                field.name,
-                first_m,
-                with_delta,
-                all_commands_have_two_samples,
-            );
+            const cell: ?ChangeCell = if (with_change)
+                .of(m, changes, field.name, all_commands_have_two_samples)
+            else
+                null;
+            try printMeasurement(terminal, layout, m, field.name, cell);
         }
     }
+}
+
+fn changesByRound(first: []const Sample, later: []const Sample, log_ratios: []f64) Command.Changes {
+    std.debug.assert(first.len == later.len and first.len == log_ratios.len);
+    var changes: Command.Changes = .{};
+    inline for (comptime std.meta.fieldNames(Command.Changes)) |field| {
+        const complete = for (first, later, log_ratios) |a, b, *log_ratio| {
+            const before = @field(a, field);
+            const after = @field(b, field);
+            if (before == 0 or after == 0) break false;
+            log_ratio.* = @log(@as(f64, @floatFromInt(after)) / @as(f64, @floatFromInt(before)));
+        } else true;
+        if (complete) @field(changes, field) = round_change.fromLogRatios(log_ratios);
+    }
+    return changes;
 }
 
 fn anyCommandHasMajorFaults(commands: []const Command) bool {
@@ -1015,6 +1060,13 @@ const CommandRoundOrder = struct {
             },
             else => self.genericCommandAt(position),
         };
+    }
+
+    fn positionOf(self: CommandRoundOrder, command_index: usize) usize {
+        for (0..self.command_count) |position| {
+            if (self.commandAt(position) == command_index) return position;
+        }
+        unreachable;
     }
 
     fn genericCommandAt(self: CommandRoundOrder, position: usize) usize {
@@ -1423,6 +1475,7 @@ fn collectOneMeasuredSample(
 
     std.debug.assert(command.sample_count < command.samples.len);
     command.samples[command.sample_count] = measured.measurement.sample;
+    command.samples[command.sample_count].exit_code = measured.term.exited;
     command.sample_count += 1;
 }
 
@@ -1458,13 +1511,15 @@ fn updateRoundProgress(
     try bar.render(io);
 }
 
+const StopReason = enum { duration, max_samples };
+
 fn benchmarkCommands(
     io: Io,
     commands: []Command,
     config: CommandBenchmarkConfig,
     bar: ?*progress.ProgressBar,
     stderr_w: *Io.Writer,
-) !void {
+) !StopReason {
     const command_count = commands.len;
     for (0..config.warmup) |warmup_round| {
         const rounds_before_measurement = config.warmup - warmup_round;
@@ -1539,6 +1594,7 @@ fn benchmarkCommands(
             return error.CliReported;
         }
     }
+    return if (completed_rounds == config.max_samples) .max_samples else .duration;
 }
 
 // --- JSON destination ---
@@ -1634,7 +1690,8 @@ fn runMain(init: process.Init) !void {
     var allow_failures = false;
     var json_path: ?[]const u8 = null;
     var quiet = false;
-    var min_samples: u64 = default_min_samples;
+    var export_samples = false;
+    var requested_min_samples: ?u64 = null;
     var max_samples: u64 = help.max_samples_cap;
     var max_samples_clamped_from: ?u64 = null;
     var warmup: usize = default_warmup;
@@ -1690,10 +1747,12 @@ fn runMain(init: process.Init) !void {
             } else {
                 json_path = default_json_output_path;
             }
+        } else if (std.mem.eql(u8, arg, "--samples")) {
+            export_samples = true;
         } else if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) {
             quiet = true;
         } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--min-samples")) {
-            min_samples = parseFlagInt(u64, args, &arg_i, arg);
+            requested_min_samples = parseFlagInt(u64, args, &arg_i, arg);
         } else if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--max-samples")) {
             const parsed_max = parseFlagInt(u64, args, &arg_i, arg);
             max_samples = @min(parsed_max, help.max_samples_cap);
@@ -1718,6 +1777,7 @@ fn runMain(init: process.Init) !void {
         }
     }
 
+    const min_samples = requested_min_samples orelse defaultMinSamples(max_samples);
     const group_budget_ns = validateRunInput(
         commands.items.len,
         min_samples,
@@ -1751,6 +1811,11 @@ fn runMain(init: process.Init) !void {
         },
     };
 
+    if (export_samples and json_path == null) {
+        @branchHint(.cold);
+        std.debug.print("error: --samples needs --json, which names the file\n", .{});
+        process.exit(1);
+    }
     if (json_path != null) {
         if (firstCommandWithoutJsonText(commands.items)) |command_index| {
             @branchHint(.cold);
@@ -1860,7 +1925,7 @@ fn runMain(init: process.Init) !void {
         .child_exit_notifier = if (child_exit_notifier) |*notifier| notifier else null,
     };
 
-    try benchmarkCommands(
+    const stop_reason = try benchmarkCommands(
         io,
         commands.items,
         bench_config,
@@ -1882,6 +1947,17 @@ fn runMain(init: process.Init) !void {
             });
             return error.CliReported;
         };
+    }
+
+    if (commands.items.len > 1) {
+        const log_ratios = try arena.alloc(f64, commands.items[0].sample_count);
+        const first = commands.items[0].samples[0..commands.items[0].sample_count];
+        for (commands.items[1..]) |*command| {
+            command.changes = if (first.len < 2)
+                .{}
+            else
+                changesByRound(first, command.samples[0..command.sample_count], log_ratios);
+        }
     }
 
     for (commands.items) |command| {
@@ -1946,6 +2022,7 @@ fn runMain(init: process.Init) !void {
             .max_samples_requested = max_samples_clamped_from,
             .warmup = warmup,
             .allow_failures = allow_failures,
+            .samples_stopped_by = if (export_samples) stop_reason else null,
         };
         printJsonOutput(&file_writer.interface, commands.items, json_config) catch |err| {
             reportJsonFileError(path, err);
@@ -1984,6 +2061,7 @@ const JsonRunConfig = struct {
     max_samples_requested: ?u64,
     warmup: usize,
     allow_failures: bool,
+    samples_stopped_by: ?StopReason = null,
 };
 
 fn firstCommandWithoutJsonText(commands: []const Command) ?usize {
@@ -2005,9 +2083,18 @@ fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !v
     try s.write(help.version);
     try s.objectField("config");
     try writeJsonConfig(&s, config);
+    if (config.samples_stopped_by) |reason| {
+        try s.objectField("collection");
+        try s.beginObject();
+        try s.objectField("rounds");
+        try s.write(commands[0].sample_count);
+        try s.objectField("stopped_by");
+        try s.write(@tagName(reason));
+        try s.endObject();
+    }
     try s.objectField("results");
     try s.beginArray();
-    for (commands) |cmd| {
+    for (commands, 0..) |cmd, command_index| {
         try s.beginObject();
         try s.objectField("command");
         try s.write(cmd.raw_cmd);
@@ -2020,6 +2107,12 @@ fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !v
         inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
             try s.objectField(field.name);
             try writeJsonMeasurement(&s, @field(cmd.measurements, field.name));
+        }
+        try s.objectField("compared_to_first");
+        try writeJsonChanges(&s, cmd.changes);
+        if (config.samples_stopped_by != null) {
+            try s.objectField("samples");
+            try writeJsonSamples(&s, cmd.samples[0..cmd.sample_count], commands.len, command_index);
         }
         try s.endObject();
     }
@@ -2043,6 +2136,55 @@ fn writeJsonConfig(s: *std.json.Stringify, config: JsonRunConfig) !void {
     try s.write(config.warmup);
     try s.objectField("allow_failures");
     try s.write(config.allow_failures);
+    try s.endObject();
+}
+
+fn writeJsonChanges(s: *std.json.Stringify, changes: ?Command.Changes) !void {
+    const by_metric = changes orelse return s.write(null);
+    try s.beginObject();
+    inline for (comptime std.meta.fieldNames(Command.Changes)) |field| {
+        try s.objectField(field);
+        if (@field(by_metric, field)) |change| {
+            try s.beginObject();
+            try s.objectField("change");
+            try s.write(change.center);
+            try s.objectField("low");
+            try s.write(if (change.range) |range| range.low else null);
+            try s.objectField("high");
+            try s.write(if (change.range) |range| range.high else null);
+            try s.endObject();
+        } else try s.write(null);
+    }
+    try s.endObject();
+}
+
+fn writeJsonSamples(
+    s: *std.json.Stringify,
+    samples: []const Sample,
+    command_count: usize,
+    command_index: usize,
+) !void {
+    const whitespace = s.options.whitespace;
+    defer s.options.whitespace = whitespace;
+    try s.beginObject();
+    try s.objectField("position");
+    try s.beginArray();
+    s.options.whitespace = .minified;
+    for (0..samples.len) |round| {
+        const order = CommandRoundOrder.measured(command_count, round);
+        try s.write(order.positionOf(command_index) + 1);
+    }
+    try s.endArray();
+    const fields = [_][]const u8{"exit_code"} ++ comptime std.meta.fieldNames(Command.Measurements).*;
+    inline for (fields) |name| {
+        s.options.whitespace = whitespace;
+        try s.objectField(name);
+        try s.beginArray();
+        s.options.whitespace = .minified;
+        for (samples) |sample| try s.write(@field(sample, name));
+        try s.endArray();
+    }
+    s.options.whitespace = whitespace;
     try s.endObject();
 }
 
@@ -2839,9 +2981,7 @@ fn printMeasurement(
     layout: TableLayout,
     m: Measurement,
     name: []const u8,
-    first_m: ?Measurement,
-    with_delta: bool,
-    all_commands_have_two_samples: bool,
+    cell: ?ChangeCell,
 ) !void {
     const w = terminal.writer;
     const color_enabled = terminal.mode != .no_color;
@@ -2867,33 +3007,19 @@ fn printMeasurement(
     try writeUnitAligned(terminal, w, &vis, .left, 0, @floatFromInt(m.max), m.unit, .magenta, color_enabled, &unit_buf);
     try TableLayout.padVis(w, &vis, layout.minMaxColEndVis());
 
-    try TableLayout.gap(w, &vis);
-    try TableLayout.padVis(w, &vis, layout.outlierStartVis());
     var outlier_buf: [32]u8 = undefined;
-    const outlier_line = try formatOutlierLine(&outlier_buf, m.outlier_count, m.sample_count);
-    if (metricExceedsOutlierRateThreshold(m))
-        try terminal.setColor(.yellow)
-    else
-        try terminal.setColor(.dim);
-    try w.writeAll(outlier_line);
+    const share = outlierShareText(&outlier_buf, m);
+    const count_w: usize = @intCast(std.fmt.count("{d}", .{m.outlier_count}));
+    try TableLayout.padVis(w, &vis, layout.outlierCountEndVis() - count_w);
+    try terminal.setColor(if (metricExceedsOutlierRateThreshold(m)) .yellow else .dim);
+    try w.print("{d}", .{m.outlier_count});
+    vis += count_w;
+    try TableLayout.padVis(w, &vis, layout.outlierEndVis() - share.len);
+    try w.writeAll(share);
     try terminal.setColor(.reset);
-    vis = layout.outlierStartVis() + visibleLen(outlier_line);
+    vis = layout.outlierEndVis();
 
-    if (with_delta) {
-        try TableLayout.padVis(w, &vis, layout.outlierStartVis() + layout.outlier_w);
-        try TableLayout.gap(w, &vis);
-        try TableLayout.padVis(w, &vis, layout.deltaStartVis());
-        try writeDelta(
-            w,
-            terminal,
-            &vis,
-            layout,
-            m,
-            first_m,
-            all_commands_have_two_samples,
-            color_enabled,
-        );
-    }
+    if (cell) |c| try writeChange(w, terminal, &vis, layout, c);
 
     try terminal.setColor(.reset);
     try w.writeAll("\n");
@@ -3017,21 +3143,6 @@ fn summarizeWallTime(values: []const u64) !Measurement {
     return try Measurement.summarizeField(samples[0..values.len], scratch[0..values.len], "wall_time", .nanoseconds);
 }
 
-fn measurementForDeltaTest(mean: f64, std_dev: f64, sample_count: u64) Measurement {
-    return .{
-        .q1 = 0,
-        .median = 0,
-        .q3 = 0,
-        .min = 0,
-        .max = 0,
-        .mean = mean,
-        .std_dev = std_dev,
-        .outlier_count = 0,
-        .sample_count = sample_count,
-        .unit = .count,
-    };
-}
-
 fn stripAnsiForTest(input: []const u8, out: *[256]u8) []const u8 {
     var o: usize = 0;
     var i: usize = 0;
@@ -3049,16 +3160,26 @@ fn stripAnsiForTest(input: []const u8, out: *[256]u8) []const u8 {
     return out[0..o];
 }
 
-fn expectDeltaPlain(
-    want: []const u8,
-    m: Measurement,
-    first_m: ?Measurement,
-    all_commands_have_two_samples: bool,
-) !void {
-    var buf: [64]u8 = undefined;
-    var w = Io.Writer.fixed(&buf);
-    try writeDeltaPlain(&w, m, first_m, all_commands_have_two_samples);
-    try std.testing.expectEqualStrings(want, w.buffered());
+fn changeForTest(center: f64, low: f64, high: f64) Change {
+    return .{ .center = center, .range = .{ .low = low, .high = high } };
+}
+
+fn changesFill(each: ?Change) Command.Changes {
+    var out: Command.Changes = .{};
+    inline for (comptime std.meta.fieldNames(Command.Changes)) |field| @field(out, field) = each;
+    return out;
+}
+
+fn expectChangeCell(cell: ChangeCell, change: []const u8, range: []const u8, clear: bool) !void {
+    var low_buf: [64]u8 = undefined;
+    var high_buf: [64]u8 = undefined;
+    var range_buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(change, cell.changeText(&low_buf));
+    const range_text = if (cell.range()) |r|
+        try std.fmt.bufPrint(&range_buf, "{s}{s}{s}", .{ percentText(&low_buf, r.low), sep_minmax, percentText(&high_buf, r.high) })
+    else if (cell.lacksOnlyRange()) "n/a" else "";
+    try std.testing.expectEqualStrings(range, range_text);
+    try std.testing.expectEqual(clear, cell.isClear());
 }
 
 fn tableFixture(
@@ -3105,7 +3226,7 @@ fn tableFixtureMeasurements(major_faults: Measurement) Command.Measurements {
 fn renderResultsTableForTest(
     buf: *[8192]u8,
     measurements: Command.Measurements,
-    baseline: ?Command.Measurements,
+    changes: ?Command.Changes,
     mode: Io.Terminal.Mode,
     show_major_faults: bool,
 ) ![]const u8 {
@@ -3114,10 +3235,10 @@ fn renderResultsTableForTest(
     try printResultsTable(
         &w,
         term,
-        TableLayout.compute(measurements, baseline, baseline != null, show_major_faults, true),
+        TableLayout.compute(measurements, changes, changes != null, show_major_faults, true),
         measurements,
-        baseline,
-        baseline != null,
+        changes,
+        changes != null,
         show_major_faults,
         true,
     );
@@ -3161,7 +3282,7 @@ fn isTableDataRow(vis_line: []const u8) bool {
 fn scanTableSeparatorAlignment(out: []const u8, layout: TableLayout, check_zero_delta_order: bool) !void {
     const expect_mean_sep = layout.meanSepVis();
     const expect_min_sep = layout.minSepVis();
-    const expect_outlier_start = layout.outlierStartVis();
+    const expect_outlier_end = layout.outlierEndVis();
     var line_start: usize = 0;
     while (line_start < out.len) {
         const line_end = std.mem.indexOfScalarPos(u8, out, line_start, '\n') orelse out.len;
@@ -3171,19 +3292,18 @@ fn scanTableSeparatorAlignment(out: []const u8, layout: TableLayout, check_zero_
         if (std.mem.startsWith(u8, vis_line, "  measurement")) {
             try std.testing.expectEqual(expect_mean_sep, visibleIndexOfUtf8(line, sep_mean));
             try std.testing.expectEqual(expect_min_sep, visibleIndexOfUtf8(line, sep_minmax));
-            try std.testing.expectEqual(expect_outlier_start, visibleIndexOfUtf8(line, "outliers"));
+            try std.testing.expectEqual(expect_outlier_end, visibleIndexOfUtf8(line, "outliers").? + "outliers".len);
         }
         if (isTableDataRow(vis_line)) {
             if (check_zero_delta_order and std.mem.startsWith(u8, vis_line, "  wall_time")) {
                 try std.testing.expect(std.mem.indexOf(u8, vis_line, "-  0.0%") == null);
-                const delta_pct = std.mem.lastIndexOf(u8, vis_line, "0%") orelse unreachable;
-                const outlier_pct = std.mem.indexOf(u8, vis_line, "0 (0%)") orelse unreachable;
+                const delta_pct = std.mem.indexOf(u8, vis_line, "  0%  ") orelse unreachable;
+                const outlier_pct = std.mem.indexOf(u8, vis_line, "(0%)") orelse unreachable;
                 try std.testing.expect(delta_pct > outlier_pct);
             }
             try std.testing.expectEqual(expect_mean_sep, visibleIndexOfUtf8(line, sep_mean));
             try std.testing.expectEqual(expect_min_sep, visibleIndexOfUtf8(line, sep_minmax));
-            const outlier_at = visibleIndexOfUtf8(line, "0 (0%)") orelse visibleIndexOfUtf8(line, "outliers");
-            if (outlier_at) |at| try std.testing.expectEqual(expect_outlier_start, at);
+            if (visibleIndexOfUtf8(line, "(0%)")) |at| try std.testing.expectEqual(expect_outlier_end, at + "(0%)".len);
         }
         if (line_end == out.len) break;
         line_start = line_end + 1;
@@ -3231,16 +3351,16 @@ fn tableAlignmentInvariantsTest(mode: Io.Terminal.Mode, case: TableAlignmentCase
     switch (case) {
         .mixed_units => {
             const measurements = tableFixtureMeasurements(f.wall);
-            const layout = TableLayout.compute(measurements, measurements, true, true, true);
+            const layout = TableLayout.compute(measurements, null, true, true, true);
+            const cell: ChangeCell = .{ .first = .zero };
             try TableLayout.printHeader(&w, term, layout, true);
-            try printMeasurement(term, layout, f.wall, "wall_time", null, true, true);
-            try printMeasurement(term, layout, f.rss, "peak_rss", f.wall, true, true);
-            try printMeasurement(term, layout, f.faults, "minor_faults", f.wall, true, true);
-            try printMeasurement(term, layout, f.cycles, "cpu_cycles", f.wall, true, true);
+            try printMeasurement(term, layout, f.wall, "wall_time", cell);
+            try printMeasurement(term, layout, f.rss, "peak_rss", cell);
+            try printMeasurement(term, layout, f.faults, "minor_faults", cell);
+            try printMeasurement(term, layout, f.cycles, "cpu_cycles", cell);
             try scanTableInvariants(w.buffered(), layout, false);
         },
         .zero_delta => {
-            const baseline = tableFixtureMeasurements(f.wall);
             const compare = Command.Measurements{
                 .wall_time = f.wall,
                 .peak_rss = f.zero_delta_rss,
@@ -3252,11 +3372,13 @@ fn tableAlignmentInvariantsTest(mode: Io.Terminal.Mode, case: TableAlignmentCase
                 .cache_misses = f.wall,
                 .branch_misses = f.wall,
             };
-            const layout = TableLayout.compute(compare, baseline, true, true, true);
+            const changes = changesFill(changeForTest(0, -0.01, 0.01));
+            const layout = TableLayout.compute(compare, changes, true, true, true);
+            const cell: ChangeCell = .{ .later = changes.wall_time };
             try TableLayout.printHeader(&w, term, layout, true);
-            try printMeasurement(term, layout, compare.wall_time, "wall_time", baseline.wall_time, true, true);
-            try printMeasurement(term, layout, compare.peak_rss, "peak_rss", baseline.peak_rss, true, true);
-            try printMeasurement(term, layout, compare.minor_faults, "minor_faults", baseline.minor_faults, true, true);
+            try printMeasurement(term, layout, compare.wall_time, "wall_time", cell);
+            try printMeasurement(term, layout, compare.peak_rss, "peak_rss", cell);
+            try printMeasurement(term, layout, compare.minor_faults, "minor_faults", cell);
             try scanTableInvariants(w.buffered(), layout, true);
         },
     }
@@ -3351,6 +3473,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         cache_references: JsonMeasurementV1,
         cache_misses: JsonMeasurementV1,
         branch_misses: JsonMeasurementV1,
+        compared_to_first: ?struct {},
     };
     const Parsed = struct {
         schema_version: u32,
@@ -3402,6 +3525,8 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         );
     }
 
+    try std.testing.expect(result.compared_to_first == null);
+
     config.max_samples_requested = null;
     w = .fixed(&buf);
     try printJsonOutput(&w, &commands, config);
@@ -3409,6 +3534,26 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
     defer unclamped.deinit();
     try std.testing.expectEqual(@as(?u64, null), unclamped.value.config.max_samples_requested);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"max_samples_requested\": null") != null);
+}
+
+test "[unit] - [JSON comparison]: writes each change with its range, and null where the table shows n/a" {
+    const cases = [_]struct { changes: ?Command.Changes, want: []const u8 }{
+        .{ .changes = null, .want = "null" },
+        .{
+            .changes = .{ .wall_time = changeForTest(-0.5, -0.625, 0.25), .peak_rss = .{ .center = 2, .range = null } },
+            .want = "{\"wall_time\":{\"change\":-0.5,\"low\":-0.625,\"high\":0.25}," ++
+                "\"peak_rss\":{\"change\":2,\"low\":null,\"high\":null}," ++
+                "\"minor_faults\":null,\"major_faults\":null,\"cpu_cycles\":null,\"instructions\":null," ++
+                "\"cache_references\":null,\"cache_misses\":null,\"branch_misses\":null}",
+        },
+    };
+    for (cases) |c| {
+        var buf: [1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var s = std.json.Stringify{ .writer = &w, .options = .{} };
+        try writeJsonChanges(&s, c.changes);
+        try std.testing.expectEqualStrings(c.want, w.buffered());
+    }
 }
 
 test "[integration] - [JSON v1]: preserves parsed UTF-8, quoting, and empty arguments" {
@@ -3445,6 +3590,68 @@ test "[integration] - [JSON v1]: preserves parsed UTF-8, quoting, and empty argu
     const json_argv = result.get("argv").?.array.items;
     try std.testing.expectEqual(expected_argv.len, json_argv.len);
     for (json_argv, expected_argv) |actual, expected| try std.testing.expectEqualStrings(expected, actual.string);
+}
+
+test "[unit] - [JSON samples]: writes one entry per round and leaves the summary file unchanged" {
+    var first_samples: [3]Sample = undefined;
+    var second_samples: [3]Sample = undefined;
+    for (&first_samples, &second_samples, 0..) |*first, *second, round| {
+        first.* = sampleWith("wall_time", 10 + round);
+        second.* = sampleWith("peak_rss", 4096 * (round + 1));
+    }
+    second_samples[1].exit_code = 7;
+    const summary = measurementsFill(testMeasurement(.count));
+    var commands = [_]Command{
+        .{ .raw_cmd = "a", .argv = &.{"a"}, .measurements = summary, .samples = &first_samples, .sample_count = 3, .failed_sample_count = 0 },
+        .{ .raw_cmd = "b", .argv = &.{"b"}, .measurements = summary, .samples = &second_samples, .sample_count = 3, .failed_sample_count = 1 },
+    };
+    var config = JsonRunConfig{
+        .duration_ms = 0,
+        .min_samples = 3,
+        .max_samples = 3,
+        .max_samples_requested = null,
+        .warmup = 0,
+        .allow_failures = true,
+    };
+    var plain_buffer: [16 * 1024]u8 = undefined;
+    var plain = Io.Writer.fixed(&plain_buffer);
+    try printJsonOutput(&plain, &commands, config);
+    try std.testing.expect(std.mem.find(u8, plain.buffered(), "\"samples\"") == null);
+    try std.testing.expect(std.mem.find(u8, plain.buffered(), "\"collection\"") == null);
+
+    config.samples_stopped_by = .max_samples;
+    var full_buffer: [16 * 1024]u8 = undefined;
+    var full = Io.Writer.fixed(&full_buffer);
+    try printJsonOutput(&full, &commands, config);
+    const text = full.buffered();
+    for ([_][]const u8{
+        \\  "collection": {
+        \\    "rounds": 3,
+        \\    "stopped_by": "max_samples"
+        \\  },
+        ,
+        \\      "samples": {
+        \\        "position": [1,2,1],
+        \\        "exit_code": [0,0,0],
+        \\        "wall_time": [10,11,12],
+        \\        "peak_rss": [0,0,0],
+        ,
+        \\        "position": [2,1,2],
+        \\        "exit_code": [0,7,0],
+        \\        "wall_time": [0,0,0],
+        \\        "peak_rss": [4096,8192,12288],
+        ,
+        \\        "branch_misses": [0,0,0]
+        \\      }
+        \\    }
+        \\  ]
+        \\}
+    }) |part| {
+        errdefer std.debug.print("missing:\n{s}\n", .{part});
+        try std.testing.expect(std.mem.find(u8, text, part) != null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
+    parsed.deinit();
 }
 
 test "[failure] - [JSON v1]: finds the first command whose text is not UTF-8" {
@@ -3572,10 +3779,12 @@ test "[integration] - [JSON path]: recognizes a program that the output would re
 
 test "[unit] - [outlier note]: requires the configured rate and metric count" {
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("2 (20%)", try formatOutlierLine(&buf, 2, 10));
-    try std.testing.expectEqualStrings("99 (n/a)", try formatOutlierLine(&buf, 99, 0));
-
     var meas = testMeasurement(.count);
+    meas.outlier_count = 2;
+    meas.sample_count = 10;
+    try std.testing.expectEqualStrings("(20%)", outlierShareText(&buf, meas));
+    meas.sample_count = 0;
+    try std.testing.expectEqualStrings("(n/a)", outlierShareText(&buf, meas));
     meas.sample_count = 5;
     meas.outlier_count = 1;
     try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
@@ -4322,19 +4531,52 @@ test "[unit] - [command summary]: covers every measurement field" {
     try std.testing.expectEqual(Measurement.Unit.count, m.cpu_cycles.unit);
 }
 
-test "[unit] - [comparison delta]: shows only a signed change in command means" {
-    try expectDeltaPlain("0%", measurementForDeltaTest(100, 10, 10), null, true);
-    try expectDeltaPlain("n/a", measurementForDeltaTest(100, 10, 10), null, false);
-    try expectDeltaPlain("n/a", measurementForDeltaTest(0, 0, 10), null, true);
-    try expectDeltaPlain("n/a", measurementForDeltaTest(5, 1, 10), measurementForDeltaTest(0, 0, 10), true);
-    try expectDeltaPlain("0%", measurementForDeltaTest(100, 10, 10), measurementForDeltaTest(100, 10, 10), true);
-    try expectDeltaPlain("0%", measurementForDeltaTest(100.04, 10, 10), measurementForDeltaTest(100, 10, 10), true);
-    try expectDeltaPlain("0%", measurementForDeltaTest(99.96, 10, 10), measurementForDeltaTest(100, 10, 10), true);
-    try expectDeltaPlain("+10.0%", measurementForDeltaTest(110, 999, 2), measurementForDeltaTest(100, 1, 7), true);
-    try expectDeltaPlain("-10.0%", measurementForDeltaTest(90, 1, 9), measurementForDeltaTest(100, 999, 2), true);
+test "[unit] - [change cell]: shows a signed change, its range, and what is unavailable" {
+    try expectChangeCell(.{ .later = changeForTest(-0.871, -0.8803, -0.861) }, "-87.1%", "-88.0% … -86.1%", true);
+    try expectChangeCell(.{ .later = changeForTest(0.02, -0.001, 0.05) }, "+2.0%", "-0.1% … +5.0%", false);
+    try expectChangeCell(.{ .later = changeForTest(0.0004, 0.0001, 0.0006) }, "0%", "0% … +0.1%", true);
+    try expectChangeCell(.{ .later = changeForTest(-0.0004, -0.0004, 0) }, "0%", "0% … 0%", false);
+    try expectChangeCell(.{ .later = .{ .center = 1.5, .range = null } }, "+150.0%", "n/a", false);
+    try expectChangeCell(.{ .later = null }, "n/a", "", false);
+
+    const some = testMeasurement(.count);
+    var none = some;
+    none.max = 0;
+    try expectChangeCell(.of(some, null, "cpu_cycles", true), "0%", "", false);
+    try expectChangeCell(.of(some, null, "cpu_cycles", false), "n/a", "", false);
+    try expectChangeCell(.of(none, null, "cpu_cycles", true), "n/a", "", false);
+    const changes = changesFill(changeForTest(0.1, 0.05, 0.15));
+    try expectChangeCell(.of(some, changes, "cpu_cycles", true), "+10.0%", "+5.0% … +15.0%", true);
+    try expectChangeCell(.of(some, changes, "cpu_cycles", false), "n/a", "", false);
+}
+
+test "[unit] - [change by round]: pairs the samples of one round and skips a metric with a zero" {
+    var first: [6]Sample = undefined;
+    var later: [6]Sample = undefined;
+    var log_ratios: [6]f64 = undefined;
+    for (&first, &later, 0..) |*a, *b, round| {
+        a.* = std.mem.zeroes(Sample);
+        b.* = std.mem.zeroes(Sample);
+        a.wall_time = @as(u64, 1000) << @intCast(round);
+        b.wall_time = a.wall_time * 2;
+        a.peak_rss = 4096;
+        b.peak_rss = 4096;
+        a.minor_faults = 5;
+        b.minor_faults = if (round == 3) 0 else 5;
+    }
+    const changes = changesByRound(&first, &later, &log_ratios);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), changes.wall_time.?.center, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), changes.wall_time.?.range.?.low, 1e-12);
+    try std.testing.expectEqual(@as(f64, 0), changes.peak_rss.?.center);
+    try std.testing.expect(!changes.peak_rss.?.isClear());
+    try std.testing.expectEqual(@as(?Change, null), changes.minor_faults);
+    try std.testing.expectEqual(@as(?Change, null), changes.major_faults);
 }
 
 fn expectRoundPermutation(order: CommandRoundOrder) !void {
+    for (0..order.command_count) |position| {
+        try std.testing.expectEqual(position, order.positionOf(order.commandAt(position)));
+    }
     var seen: [64]bool = @splat(false);
     std.debug.assert(order.command_count <= seen.len);
     for (0..order.command_count) |position| {
@@ -4571,6 +4813,18 @@ test "[regression] - [run input]: command and sample errors win before duration 
     }
 }
 
+test "[edge] - [run input]: the default minimum gives way to a lower maximum" {
+    const cases = [_]struct { max_samples: u64, want: u64 }{
+        .{ .max_samples = 0, .want = 1 },
+        .{ .max_samples = 1, .want = 1 },
+        .{ .max_samples = 5, .want = 5 },
+        .{ .max_samples = 6, .want = 6 },
+        .{ .max_samples = 7, .want = 6 },
+        .{ .max_samples = help.max_samples_cap, .want = 6 },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.want, defaultMinSamples(c.max_samples));
+}
+
 test "[unit] - [optional table row]: uses one major-fault choice for every command" {
     const zero_faults = Measurement{
         .q1 = 0,
@@ -4624,11 +4878,11 @@ test "[unit] - [optional table row]: uses one major-fault choice for every comma
     try std.testing.expect(show_major_faults);
     for (commands, 0..) |command, command_index| {
         var table_buf: [8192]u8 = undefined;
-        const baseline: ?Command.Measurements = if (command_index == 0) null else commands[0].measurements;
+        const changes: ?Command.Changes = if (command_index == 0) null else .{};
         const table = try renderResultsTableForTest(
             &table_buf,
             command.measurements,
-            baseline,
+            changes,
             .no_color,
             show_major_faults,
         );
@@ -4640,11 +4894,11 @@ test "[unit] - [optional table row]: uses one major-fault choice for every comma
     try std.testing.expect(anyCommandHasMajorFaults(&commands));
     for (commands, 0..) |command, command_index| {
         var table_buf: [8192]u8 = undefined;
-        const baseline: ?Command.Measurements = if (command_index == 0) null else commands[0].measurements;
+        const changes: ?Command.Changes = if (command_index == 0) null else .{};
         const table = try renderResultsTableForTest(
             &table_buf,
             command.measurements,
-            baseline,
+            changes,
             .no_color,
             true,
         );
@@ -4652,59 +4906,25 @@ test "[unit] - [optional table row]: uses one major-fault choice for every comma
     }
 }
 
-test "[unit] - [comparison table]: renders signed, zero, and unavailable deltas" {
-    const baseline = measurementsFill(measurementForDeltaTest(100, 999, 2));
-    const compare = measurementsFill(measurementForDeltaTest(110, 1, 7));
+test "[unit] - [comparison table]: renders signed and unavailable changes in every row" {
+    const measurements = measurementsFill(testMeasurement(.count));
+    const changes = changesFill(changeForTest(0.1, 0.05, 0.15));
     var out_buf: [8192]u8 = undefined;
-    const out = try renderResultsTableForTest(
-        &out_buf,
-        compare,
-        baseline,
-        .no_color,
-        true,
-    );
-
-    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, out, "+10.0%"));
+    const out = try renderResultsTableForTest(&out_buf, measurements, changes, .no_color, true);
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, out, "+10.0%  +5.0% … +15.0%\n"));
     try std.testing.expectEqual(@as(usize, 10), std.mem.count(u8, out, sep_mean));
-    try std.testing.expect(std.mem.indexOf(u8, out, "! +") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "* -") == null);
+    try std.testing.expect(std.mem.find(u8, out, "change    95% range\n") != null);
 
-    const one_sample = measurementsFill(measurementForDeltaTest(90, 1, 1));
-    var baseline_buf: [8192]u8 = undefined;
-    var baseline_writer = Io.Writer.fixed(&baseline_buf);
-    const baseline_term = Io.Terminal{ .writer = &baseline_writer, .mode = .no_color };
-    try printResultsTable(
-        &baseline_writer,
-        baseline_term,
-        TableLayout.compute(baseline, null, true, true, false),
-        baseline,
-        null,
-        true,
-        true,
-        false,
-    );
-    try std.testing.expectEqual(
-        @as(usize, 9),
-        std.mem.count(u8, baseline_writer.buffered(), "n/a"),
-    );
-
-    var candidate_buf: [8192]u8 = undefined;
-    var candidate_writer = Io.Writer.fixed(&candidate_buf);
-    const candidate_term = Io.Terminal{ .writer = &candidate_writer, .mode = .no_color };
-    try printResultsTable(
-        &candidate_writer,
-        candidate_term,
-        TableLayout.compute(one_sample, baseline, true, true, false),
-        one_sample,
-        baseline,
-        true,
-        true,
-        false,
-    );
-    try std.testing.expectEqual(
-        @as(usize, 18),
-        std.mem.count(u8, candidate_writer.buffered(), "n/a"),
-    );
+    var one_sample = testMeasurement(.count);
+    one_sample.sample_count = 1;
+    for ([_]?Command.Changes{ null, changes }) |list| {
+        var buf: [8192]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        const term = Io.Terminal{ .writer = &w, .mode = .no_color };
+        const summary = measurementsFill(one_sample);
+        try printResultsTable(&w, term, TableLayout.compute(summary, list, true, true, false), summary, list, true, true, false);
+        try std.testing.expectEqual(@as(usize, 18), std.mem.count(u8, w.buffered(), "n/a"));
+    }
 
     for (&[_]Io.Terminal.Mode{ .no_color, .escape_codes }) |mode| {
         try tableAlignmentInvariantsTest(mode, .mixed_units);
@@ -4858,6 +5078,25 @@ fn reportCommandForTest(which: enum { a, b, c, zero, extreme }, count: u64) Comm
 }
 
 fn reportCommandsForTest(name: []const u8, storage: *[3]Command) ![]Command {
+    const commands = try reportSummariesForTest(name, storage);
+    for (commands[1..]) |*command| {
+        command.changes = .{};
+        inline for (comptime std.meta.fieldNames(Command.Changes)) |field| {
+            const before = @field(commands[0].measurements, field).mean;
+            const after = @field(command.measurements, field).mean;
+            if (before > 0 and after > 0) {
+                const center = after / before - 1;
+                @field(command.changes.?, field) = .{
+                    .center = center,
+                    .range = if (command.sample_count < 6) null else .{ .low = center - 0.01, .high = center + 0.01 },
+                };
+            }
+        }
+    }
+    return commands;
+}
+
+fn reportSummariesForTest(name: []const u8, storage: *[3]Command) ![]Command {
     storage[0] = reportCommandForTest(.a, 100);
     if (std.mem.eql(u8, name, "single")) return storage[0..1];
     if (std.mem.eql(u8, name, "single-wide")) {
@@ -4912,98 +5151,98 @@ const ExpectedReportsForTest = struct {
     const single =
         \\Benchmark 1 (100 runs): demo --mode alpha
         \\  measurement         mean ± σ          min … max     outliers
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs   1 (1%)
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB  0 (0%)
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)
-        \\  cpu_cycles          584K ± 233K      334K … 795K    2 (2%)
-        \\  instructions        999K ± 0.00      999K … 999K    0 (0%)
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K   0 (0%)
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs     1 (1%)
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB    0 (0%)
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0      0 (0%)
+        \\  cpu_cycles          584K ± 233K      334K … 795K      2 (2%)
+        \\  instructions        999K ± 0.00      999K … 999K      0 (0%)
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K     0 (0%)
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00      0 (0%)
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0      0 (0%)
         \\
     ;
     const aa =
         \\Benchmark 1 (100 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max     outliers  delta
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs   1 (1%)    0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB  0 (0%)    0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)    0%
-        \\  cpu_cycles          584K ± 233K      334K … 795K    2 (2%)    0%
-        \\  instructions        999K ± 0.00      999K … 999K    0 (0%)    0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K   0 (0%)    0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)    n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)    0%
+        \\  measurement         mean ± σ          min … max     outliers  change    95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs     1 (1%)      0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB    0 (0%)      0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0      0 (0%)      0%
+        \\  cpu_cycles          584K ± 233K      334K … 795K      2 (2%)      0%
+        \\  instructions        999K ± 0.00      999K … 999K      0 (0%)      0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K     0 (0%)      0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00      0 (0%)     n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0      0 (0%)      0%
         \\Benchmark 2 (100 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max     outliers  delta
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs   1 (1%)    0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB  0 (0%)    0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)    0%
-        \\  cpu_cycles          584K ± 233K      334K … 795K    2 (2%)    0%
-        \\  instructions        999K ± 0.00      999K … 999K    0 (0%)    0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K   0 (0%)    0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)    n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)    0%
+        \\  measurement         mean ± σ          min … max     outliers  change    95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs     1 (1%)      0%  -1.0% … +1.0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB    0 (0%)      0%  -1.0% … +1.0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0      0 (0%)      0%  -1.0% … +1.0%
+        \\  cpu_cycles          584K ± 233K      334K … 795K      2 (2%)      0%  -1.0% … +1.0%
+        \\  instructions        999K ± 0.00      999K … 999K      0 (0%)      0%  -1.0% … +1.0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K     0 (0%)      0%  -1.0% … +1.0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00      0 (0%)     n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0      0 (0%)      0%  -1.0% … +1.0%
         \\
     ;
     const ab =
         \\Benchmark 1 (100 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max     outliers  delta
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs   1 (1%)    0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB  0 (0%)    0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)    0%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00    0 (0%)    n/a
-        \\  cpu_cycles          584K ± 233K      334K … 795K    2 (2%)    0%
-        \\  instructions        999K ± 0.00      999K … 999K    0 (0%)    0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K   0 (0%)    0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)    n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)    0%
+        \\  measurement         mean ± σ          min … max     outliers     change        95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs    1  (1%)         0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB   0  (0%)         0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)         0%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00     0  (0%)        n/a
+        \\  cpu_cycles          584K ± 233K      334K … 795K     2  (2%)         0%
+        \\  instructions        999K ± 0.00      999K … 999K     0  (0%)         0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K    0  (0%)         0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00     0  (0%)        n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0     0  (0%)         0%
         \\Benchmark 2 (100 runs, 3 failed): demo --mode beta
-        \\  measurement         mean ± σ          min … max     outliers  delta
-        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms  12 (12%)  +127.6%
-        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB  0 (0%)    -13.8%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)    0%
-        \\  major_faults        1.00 ± 0.50      0.00 … 3.00    0 (0%)    n/a
-        \\  cpu_cycles          584M ± 233M      334M … 795M    0 (0%)    +99900.0%
-        \\  instructions       1.00M ± 0.00     1.00M … 1.00M   0 (0%)    0%
-        \\  cache_references     250 ± 25.0       200 … 300     0 (0%)    -97.5%
-        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00    0 (0%)    n/a
-        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K   0 (0%)    +99900.0%
+        \\  measurement         mean ± σ          min … max     outliers     change        95% range
+        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms  12 (12%)    +127.6%    +126.6% … +128.6%
+        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB   0  (0%)     -13.8%     -14.8% … -12.8%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)         0%      -1.0% … +1.0%
+        \\  major_faults        1.00 ± 0.50      0.00 … 3.00     0  (0%)        n/a
+        \\  cpu_cycles          584M ± 233M      334M … 795M     0  (0%)  +99900.0%  +99899.0% … +99901.0%
+        \\  instructions       1.00M ± 0.00     1.00M … 1.00M    0  (0%)         0%      -1.0% … +1.0%
+        \\  cache_references     250 ± 25.0       200 … 300      0  (0%)     -97.5%     -98.5% … -96.5%
+        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00     0  (0%)        n/a
+        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K    0  (0%)  +99900.0%  +99899.0% … +99901.0%
         \\
     ;
     const three =
         \\Benchmark 1 (10000 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max     outliers    delta
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs   1 (0%)      0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB  0 (0%)      0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)      0%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00    0 (0%)      n/a
-        \\  cpu_cycles          584K ± 233K      334K … 795K    2 (0%)      0%
-        \\  instructions        999K ± 0.00      999K … 999K    0 (0%)      0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K   0 (0%)      0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)      n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)      0%
+        \\  measurement         mean ± σ          min … max       outliers         change            95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs      1  (0%)             0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB     0  (0%)             0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)             0%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
+        \\  cpu_cycles          584K ± 233K      334K … 795K       2  (0%)             0%
+        \\  instructions        999K ± 0.00      999K … 999K       0  (0%)             0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K      0  (0%)             0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)             0%
         \\Benchmark 2 (10000 runs): demo --mode beta
-        \\  measurement         mean ± σ          min … max     outliers    delta
-        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms  12 (0%)     +127.6%
-        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB  0 (0%)      -13.8%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0    0 (0%)      0%
-        \\  major_faults        1.00 ± 0.50      0.00 … 3.00    0 (0%)      n/a
-        \\  cpu_cycles          584M ± 233M      334M … 795M    0 (0%)      +99900.0%
-        \\  instructions       1.00M ± 0.00     1.00M … 1.00M   0 (0%)      0%
-        \\  cache_references     250 ± 25.0       200 … 300     0 (0%)      -97.5%
-        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00    0 (0%)      n/a
-        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K   0 (0%)      +99900.0%
+        \\  measurement         mean ± σ          min … max       outliers         change            95% range
+        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms    12  (0%)        +127.6%        +126.6% … +128.6%
+        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB     0  (0%)         -13.8%         -14.8% … -12.8%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)             0%          -1.0% … +1.0%
+        \\  major_faults        1.00 ± 0.50      0.00 … 3.00       0  (0%)            n/a
+        \\  cpu_cycles          584M ± 233M      334M … 795M       0  (0%)      +99900.0%      +99899.0% … +99901.0%
+        \\  instructions       1.00M ± 0.00     1.00M … 1.00M      0  (0%)             0%          -1.0% … +1.0%
+        \\  cache_references     250 ± 25.0       200 … 300        0  (0%)         -97.5%         -98.5% … -96.5%
+        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00       0  (0%)            n/a
+        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K      0  (0%)      +99900.0%      +99899.0% … +99901.0%
         \\Benchmark 3 (10000 runs, 10000 failed): demo --mode gamma
-        \\  measurement         mean ± σ          min … max     outliers    delta
-        \\  wall_time          3.60s ± 600ms   1.00ms … 1.00m   0 (0%)      +546182.2%
-        \\  peak_rss          1.10GB ± 1.00MB  1.05GB … 1.15GB  1200 (12%)  +94727.6%
-        \\  minor_faults         620 ± 5.00       600 … 640     0 (0%)      +895.2%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00    0 (0%)      n/a
-        \\  cpu_cycles          42.0 ± 0.00      42.0 … 42.0    0 (0%)      -100.0%
-        \\  instructions       1.00T ± 1.00G     900G … 1.10T   0 (0%)      +100050025.1%
-        \\  cache_references    9.00 ± 3.00      1.00 … 15.0    0 (0%)      -99.9%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00    0 (0%)      n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0    0 (0%)      0%
+        \\  measurement         mean ± σ          min … max       outliers         change            95% range
+        \\  wall_time          3.60s ± 600ms   1.00ms … 1.00m      0  (0%)     +546182.2%     +546181.2% … +546183.2%
+        \\  peak_rss          1.10GB ± 1.00MB  1.05GB … 1.15GB  1200 (12%)      +94727.6%      +94726.6% … +94728.6%
+        \\  minor_faults         620 ± 5.00       600 … 640        0  (0%)        +895.2%        +894.2% … +896.2%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
+        \\  cpu_cycles          42.0 ± 0.00      42.0 … 42.0       0  (0%)        -100.0%        -101.0% … -99.0%
+        \\  instructions       1.00T ± 1.00G     900G … 1.10T      0  (0%)  +100050025.1%  +100050024.1% … +100050026.1%
+        \\  cache_references    9.00 ± 3.00      1.00 … 15.0       0  (0%)         -99.9%        -100.9% … -98.9%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)             0%          -1.0% … +1.0%
         \\
     ;
 };
@@ -5032,22 +5271,21 @@ const ReportColumnsForTest = struct {
     rows_per_command: usize,
     mean_separator: usize = 26,
     minmax_separator: usize = 43,
-    outliers: usize = 54,
-    delta: ?usize = 64,
+    with_change: bool = true,
 };
 
 const report_cases_for_test = [_]ReportColumnsForTest{
-    .{ .name = "single", .command_count = 1, .rows_per_command = 8, .delta = null },
+    .{ .name = "single", .command_count = 1, .rows_per_command = 8, .with_change = false },
     .{ .name = "aa", .command_count = 2, .rows_per_command = 8 },
     .{ .name = "ab", .command_count = 2, .rows_per_command = 9 },
-    .{ .name = "three", .command_count = 3, .rows_per_command = 9, .delta = 66 },
-    .{ .name = "single-wide", .command_count = 1, .rows_per_command = 8, .delta = null },
-    .{ .name = "1", .command_count = 2, .rows_per_command = 8, .minmax_separator = 40, .outliers = 51, .delta = 61 },
+    .{ .name = "three", .command_count = 3, .rows_per_command = 9 },
+    .{ .name = "single-wide", .command_count = 1, .rows_per_command = 8, .with_change = false },
+    .{ .name = "1", .command_count = 2, .rows_per_command = 8, .minmax_separator = 40 },
     .{ .name = "2", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "3", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "5", .command_count = 2, .rows_per_command = 9 },
     .{ .name = "zero", .command_count = 2, .rows_per_command = 8 },
-    .{ .name = "extreme", .command_count = 2, .rows_per_command = 9, .mean_separator = 30, .minmax_separator = 51, .outliers = 66, .delta = 76 },
+    .{ .name = "extreme", .command_count = 2, .rows_per_command = 9, .mean_separator = 30, .minmax_separator = 51 },
     .{ .name = "headings", .command_count = 2, .rows_per_command = 9 },
 };
 
@@ -5078,40 +5316,25 @@ fn checkReportColumnsForTest(report: []const u8, expected: ReportColumnsForTest)
         try requireReportForTest(min_at > 0 and line[min_at - 1] != ' ');
         if (std.mem.startsWith(u8, line, "  measurement ")) {
             headers += 1;
-            const outlier_at = std.mem.indexOf(u8, line, "outliers") orelse return error.BadReport;
-            try requireReportForTest(try reportColumnForTest(line, outlier_at) == expected.outliers);
-            if (expected.delta) |column| {
-                const delta_at = std.mem.indexOf(u8, line, "delta") orelse return error.BadReport;
-                try requireReportForTest(try reportColumnForTest(line, delta_at) == column);
-            } else try requireReportForTest(std.mem.indexOf(u8, line, "delta") == null);
+            try requireReportForTest(std.mem.endsWith(u8, line, if (expected.with_change) "95% range" else "outliers"));
         } else {
             var index = rows % expected.rows_per_command;
             if (expected.rows_per_command == 8 and index >= 3) index += 1;
             const name = names[index];
             try requireReportForTest(std.mem.startsWith(u8, line[2..], name));
             try requireReportForTest(line[2 + name.len] == ' ');
-            const pct_at = std.mem.indexOf(u8, line, " (") orelse return error.BadReport;
-            var outlier_at = pct_at;
-            while (outlier_at > 0 and std.ascii.isDigit(line[outlier_at - 1])) outlier_at -= 1;
-            try requireReportForTest(try reportColumnForTest(line, outlier_at) == expected.outliers);
-            const close_at = std.mem.indexOfScalarPos(u8, line, pct_at, ')') orelse return error.BadReport;
-            if (expected.delta) |column| {
-                var delta_at = close_at + 1;
-                while (delta_at < line.len and line[delta_at] == ' ') delta_at += 1;
-                try requireReportForTest(delta_at < line.len);
-                try requireReportForTest(try reportColumnForTest(line, delta_at) == column);
-            } else try requireReportForTest(close_at + 1 == line.len);
             rows += 1;
         }
     }
     try requireReportForTest(headings == expected.command_count);
     try requireReportForTest(headers == expected.command_count);
     try requireReportForTest(rows == expected.command_count * expected.rows_per_command);
+    try checkSharedColumnsForTest(report, expected.command_count, expected.rows_per_command);
 }
 
 fn stripReportStylingForTest(input: []const u8, out: []u8, with_delta: bool) ![]const u8 {
     const allowed = [_]u8{ 0, 1, 2, 32, 33, 35, 36, 92, 93 };
-    const header_codes = [_]u8{ 92, 0, 1, 0, 32, 0, 1, 36, 0, 1, 0, 35, 0, 1, 93, 0, 1, 0 };
+    const header_codes = [_]u8{ 92, 0, 1, 0, 32, 0, 1, 36, 0, 1, 0, 35, 0, 1, 93, 0, 1, 0, 1, 0 };
     const value_codes = [_]u8{ 92, 2, 0, 32, 2, 0, 36, 2, 0, 35, 2, 0 };
     var codes: [32]u8 = undefined;
     var codes_len: usize = 0;
@@ -5139,13 +5362,22 @@ fn stripReportStylingForTest(input: []const u8, out: []u8, with_delta: bool) ![]
         if (input[i] == '\n') {
             const line = out[line_start..o];
             if (std.mem.startsWith(u8, line, "  measurement ")) {
-                const end: usize = if (with_delta) 18 else 16;
+                const end: usize = if (with_delta) 20 else 16;
                 try requireReportForTest(std.mem.eql(u8, codes[0..codes_len], header_codes[0..end]));
             } else if (std.mem.startsWith(u8, line, "  ")) {
-                try requireReportForTest(codes_len == @as(usize, if (with_delta) 17 else 15));
+                const with_range = codes_len == 19;
+                try requireReportForTest(codes_len == @as(usize, if (!with_delta) 15 else if (with_range) 19 else 17));
                 try requireReportForTest(std.mem.eql(u8, codes[0..12], &value_codes));
                 try requireReportForTest(codes[12] == 2 or codes[12] == 33);
-                const suffix: []const u8 = if (with_delta) &.{ 0, 2, 0, 0 } else &.{ 0, 0 };
+                const clear = with_delta and codes[14] == 1;
+                const suffix: []const u8 = if (clear)
+                    &.{ 0, 1, 0, 2, 0, 0 }
+                else if (with_range)
+                    &.{ 0, 2, 0, 2, 0, 0 }
+                else if (with_delta)
+                    &.{ 0, 2, 0, 0 }
+                else
+                    &.{ 0, 0 };
                 try requireReportForTest(std.mem.eql(u8, codes[13..codes_len], suffix));
             } else if (std.mem.startsWith(u8, line, "Benchmark ")) {
                 try requireReportForTest(std.mem.eql(u8, codes[0..codes_len], &.{ 1, 2, 0 }));
@@ -5175,7 +5407,7 @@ test "[property] - [report output]: preserves columns and styling in twelve case
         try printCommandResults(&ansi_writer, .{ .writer = &ansi_writer, .mode = .escape_codes }, commands);
         const text = plain_writer.buffered();
         try checkReportColumnsForTest(text, case);
-        try std.testing.expectEqualStrings(text, try stripReportStylingForTest(ansi_writer.buffered(), &stripped, case.delta != null));
+        try std.testing.expectEqualStrings(text, try stripReportStylingForTest(ansi_writer.buffered(), &stripped, case.with_change));
         for (commands) |command| try std.testing.expect(std.mem.indexOf(u8, text, command.raw_cmd) != null);
         if (std.mem.eql(u8, case.name, "1")) {
             try std.testing.expectEqual(@as(usize, 32), std.mem.count(u8, text, "n/a"));
@@ -5187,6 +5419,143 @@ test "[property] - [report output]: preserves columns and styling in twelve case
             try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "18446744TB"));
             try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "5124096h"));
         }
+    }
+}
+
+const ReportCellForTest = struct { start: usize, end: usize, separator: ?usize };
+
+fn reportCellsForTest(line: []const u8, cells: *[6]ReportCellForTest) ![]const ReportCellForTest {
+    var count: usize = 0;
+    var byte: usize = 0;
+    while (byte < line.len) {
+        while (byte < line.len and line[byte] == ' ') byte += 1;
+        var end = std.mem.indexOfPos(u8, line, byte, "  ") orelse line.len;
+        const next = std.mem.indexOfNonePos(u8, line, end, " ") orelse line.len;
+        if (next < line.len and line[next] == '(') end = std.mem.indexOfPos(u8, line, next, "  ") orelse line.len;
+        try requireReportForTest(count < cells.len and end > byte and line[end - 1] != ' ');
+        const text = line[byte..end];
+        const separator = std.mem.indexOf(u8, text, " ± ") orelse std.mem.indexOf(u8, text, " … ");
+        cells[count] = .{
+            .start = try reportColumnForTest(line, byte),
+            .end = try reportColumnForTest(line, end),
+            .separator = if (separator) |at| try reportColumnForTest(line, byte + at) else null,
+        };
+        count += 1;
+        byte = end;
+    }
+    return cells[0..count];
+}
+
+fn checkSharedColumnsForTest(report: []const u8, command_count: usize, rows_per_command: usize) !void {
+    const no_column = std.math.maxInt(usize);
+    var header: ?[6]ReportCellForTest = null;
+    var starts: [6]usize = @splat(no_column);
+    var ends: [6]usize = @splat(0);
+    var range_separator: ?usize = null;
+    var line_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "  ")) continue;
+        try requireReportForTest(line[2] != ' ' and line[line.len - 1] != ' ');
+        line_count += 1;
+        var storage: [6]ReportCellForTest = undefined;
+        const cells = try reportCellsForTest(line, &storage);
+        const is_header = std.mem.startsWith(u8, line, "  measurement ");
+        if (header == null) {
+            try requireReportForTest(is_header and cells.len == @as(usize, if (command_count > 1) 6 else 4));
+            header = storage;
+        }
+        try requireReportForTest(cells.len >= @as(usize, if (command_count > 1) 5 else 4));
+        try requireReportForTest(command_count > 1 or cells.len == 4);
+        for ([_]usize{ 1, 2 }) |i| try requireReportForTest(cells[i].separator.? == header.?[i].separator.?);
+        for (cells, 0..) |cell, i| {
+            if (i == 0) try requireReportForTest(cell.start == header.?[i].start);
+            if (i == 3 or i == 4) try requireReportForTest(cell.end == header.?[i].end);
+            starts[i] = @min(starts[i], cell.start);
+            ends[i] = @max(ends[i], cell.end);
+        }
+        if (cells.len < 6 or is_header) continue;
+        if (cells[5].separator) |separator| {
+            try requireReportForTest(separator == range_separator orelse separator);
+            range_separator = separator;
+        } else try requireReportForTest(cells[5].start == header.?[5].start);
+    }
+    try requireReportForTest(line_count == command_count * (rows_per_command + 1));
+    for (1..@as(usize, if (command_count > 1) 6 else 4)) |i| {
+        try requireReportForTest(starts[i] == ends[i - 1] + col_gap);
+    }
+}
+
+fn randomValueForTest(random: std.Random) u64 {
+    const edges = [_]u64{ 0, 1, 9, 10, 99, 100, 994, 995, 999, 1000, 1023, 1024, 9994, 9995, 9999, 99_949, 99_950, 999_499, 999_500, 59_999_999_999, 60_000_000_000, std.math.maxInt(u64) };
+    if (random.boolean()) return edges[random.uintLessThan(usize, edges.len)];
+    return random.int(u64) >> random.int(u6);
+}
+
+fn randomChangeForTest(random: std.Random, count: u64) ?Change {
+    if (count < 2 or random.uintLessThan(u8, 6) == 0) return null;
+    const spread: f64 = if (random.boolean()) 0.05 else 40;
+    var logs: [3]f64 = undefined;
+    for (&logs) |*log| log.* = (random.float(f64) - 0.5) * spread;
+    std.mem.sort(f64, &logs, {}, std.sort.asc(f64));
+    const range: Change.Range = .{ .low = std.math.expm1(logs[0]), .high = std.math.expm1(logs[2]) };
+    return .{ .center = std.math.expm1(logs[1]), .range = if (count < round_change.min_rounds_for_range) null else range };
+}
+
+test "[property] - [report output]: keeps every column aligned and tight for random results" {
+    var prng = std.Random.DefaultPrng.init(0x7a656272);
+    const random = prng.random();
+    const names = [_][]const u8{ "a", "./tool --flag 'x y'", "µ … ± wide", "", "a  b" };
+    for (0..400) |_| {
+        const counts = [_]u64{ 1, 2, 5, 6, 7, 99, 100, 10_000 };
+        const count = counts[random.uintLessThan(usize, counts.len)];
+        var commands: [5]Command = undefined;
+        const used = commands[0 .. 1 + random.uintLessThan(usize, commands.len)];
+        const no_major_faults = random.boolean();
+        for (used, 0..) |*command, i| {
+            command.* = .{
+                .raw_cmd = names[i],
+                .argv = &.{},
+                .measurements = undefined,
+                .sample_count = @intCast(count),
+                .failed_sample_count = random.uintAtMost(u64, count),
+                .changes = if (i == 0) null else .{},
+            };
+            inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+                const hidden = no_major_faults and comptime std.mem.eql(u8, field, "major_faults");
+                const low = if (hidden) 0 else randomValueForTest(random);
+                const high = if (hidden) 0 else @max(low, randomValueForTest(random));
+                @field(command.measurements, field) = reportMeasurementForTest(
+                    measurementFieldMeta(field).unit,
+                    @as(f64, @floatFromInt(low)) / 2 + @as(f64, @floatFromInt(high)) / 2,
+                    @as(f64, @floatFromInt(randomValueForTest(random))) / 3,
+                    low,
+                    high,
+                    random.uintAtMost(u64, count),
+                    count,
+                );
+                if (i > 0) @field(command.changes.?, field) = randomChangeForTest(random, count);
+            }
+        }
+        const rows: usize = if (anyCommandHasMajorFaults(used)) 9 else 8;
+        var plain: [16384]u8 = undefined;
+        var ansi: [16384]u8 = undefined;
+        var stripped: [16384]u8 = undefined;
+        var plain_writer = Io.Writer.fixed(&plain);
+        var ansi_writer = Io.Writer.fixed(&ansi);
+        try printCommandResults(&plain_writer, .{ .writer = &plain_writer, .mode = .no_color }, used);
+        try printCommandResults(&ansi_writer, .{ .writer = &ansi_writer, .mode = .escape_codes }, used);
+        const text = plain_writer.buffered();
+        checkSharedColumnsForTest(text, used.len, rows) catch |err| {
+            std.debug.print("{s}\n", .{text});
+            return err;
+        };
+        try std.testing.expectEqualStrings(text, try stripReportStylingForTest(ansi_writer.buffered(), &stripped, used.len > 1));
+
+        const row = std.mem.indexOf(u8, text, "  cpu_cycles").? + "  cpu_cycles".len;
+        var shifted: [16384]u8 = undefined;
+        const moved = try std.fmt.bufPrint(&shifted, "{s} {s}", .{ text[0..row], text[row..] });
+        try std.testing.expectError(error.BadReport, checkSharedColumnsForTest(moved, used.len, rows));
     }
 }
 
