@@ -7,27 +7,35 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-11-28
+
+0.6.5 tells you how far to trust a comparison: next to each change, the table shows a range that very likely holds the true one. It can also save every measured sample. What zebrac measures is the same as in 0.6.4, but some medians, upper quartiles, and outlier counts come out differently, because their calculation was corrected.
+
+Two changes need action:
+
+- **Compare saved medians, upper quartiles, and outlier counts only between files of the same zebrac version.** All other values in the JSON keep their meaning.
+- **Update any script that reads the table.** The columns `change` and `95% range` take the place of `delta`, and an outlier count can stand more than one space from its percentage.
+
 ### Added
 
-- **A range for the change**: next to the change, the table shows the range that holds the true change in about 95 of 100 comparisons. It needs 6 samples.
-- **Comparison in the JSON** (`compared_to_first`): each later command has the change and its range for every metric, as fractions.
-- **Raw samples** (`--samples`): together with `--json`, the file also holds every measured sample, by round, with the position and the exit code. Without the option, the file has the same fields as before.
+- **Range of the change** (`95% range`): about 95 of 100 such ranges hold the true change, and a range that holds 0% shows no clear difference. It needs 6 samples.
+- **Comparison in the JSON** (`compared_to_first`): each later command has the change and its range for every metric, as fractions. The JSON had no comparison before.
+- **Raw samples** (`--samples`): together with `--json`, the file also holds every measured sample by round, with its position in the round and its exit code.
 
 ### Changed
 
-- **Comparison**: the `change` column replaces `delta`. It compares the commands inside every round, not their means, so a slow moment on the machine reaches both and misleads less. A metric with a zero in any round shows `n/a`.
+- **Comparison** (`change`): commands are compared inside every round instead of by their means, so a slow moment on the machine reaches both and misleads less. A metric with a zero in any round shows `n/a`.
 - **Table**: outliers, changes, and ranges line up by their digits.
-- **Default samples** (`--min-samples`): the minimum is 6, which a range needs. It was 5. A lower `--max-samples` now lowers it, so `--max-samples 3` works without `--min-samples`.
-- **Summaries**: median, upper quartile, and outlier count change for some sample counts, so compare them only between files of the same zebrac version.
-  - The median of an even number of samples is the midpoint of the two middle values. It was the upper one.
-  - The upper quartile mirrors the lower one. It was one position too high, and with 7 samples or fewer a slow run was never counted as an outlier.
-  - The outlier note, and the highlight in the table, need at least two outliers in a metric.
-  - The table shows `n/a` for the spread of one sample. The JSON keeps 0.
-- **Output path** (`--json`): zebrac checks it before the first run. A missing or unwritable folder, or a path that is a folder, was found only after the benchmark, and the results were lost.
+- **Default samples** (`--min-samples`): the default minimum is 6 instead of 5, because the range needs 6. A lower `--max-samples` lowers it, so `--max-samples 3` works on its own.
+- **Outlier note**: the note, and the highlight in the table, need at least two outliers in a metric.
+- **One sample**: the table shows `n/a` for its spread. The JSON keeps 0.
 
 ### Fixed
 
+- **Median**: with an even number of samples, it is the midpoint of the two middle values. Before, it was the upper one.
+- **Upper quartile**: it was one position too high from 4 samples on. With 4 to 7 samples, a slow run was therefore never counted as an outlier.
 - **Rounded values**: a value that rounds up keeps three digits, as in `10.0ms` and `1.00K`. Before, 9.996 ms showed as `10.00ms` and 999.7 as `1000`.
+- **Lost results** (`--json`): an output path that cannot be written is refused before the first run. Before, the benchmark ran to its end and its results were lost.
 
 ## [0.6.4] - 2026-10-17
 
@@ -328,6 +336,7 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - **MIT license**
 - `--help` flag with grouped Sampling and Output sections
 
+[0.6.5]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.5
 [0.6.4]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.4
 [0.6.3]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.3
 [0.6.1]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.1

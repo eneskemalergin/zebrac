@@ -215,7 +215,7 @@ Default `zig build` installs one stripped ReleaseFast binary to `zig-out/bin/zeb
 ## Releasing
 
 1. Bump `version` in `src/help.zig` and add a `CHANGELOG.md` section.
-2. Commit on `main`, then tag and push: `git tag v0.6.4 && git push origin v0.6.4`
+2. Commit on `main`, then tag and push: `git tag v0.6.5 && git push origin v0.6.5`
 3. [release.yml](.github/workflows/release.yml) runs CI, builds all four Linux targets, packages `zebrac-<tag>-<arch>-linux.tar.gz` plus `SHA256SUMS`, and opens a GitHub Release with the matching CHANGELOG section as release notes.
 
 ## Compared to Hyperfine
