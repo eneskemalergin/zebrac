@@ -32,6 +32,7 @@ const default_min_samples: u64 = round_change.min_rounds_for_range;
 const default_warmup: usize = 3;
 const perf_ioctl_skip_limit_min: u32 = 32;
 const perf_ioctl_skip_limit_max: u32 = 1024;
+const perf_paranoid_limit: i32 = 2;
 const perf_read_total_time_enabled: u64 = 1 << 0;
 const perf_read_total_time_running: u64 = 1 << 1;
 var sigchld_notification_fd: std.atomic.Value(fd_t) = .init(-1);
@@ -654,9 +655,21 @@ const ChangeCell = union(enum) {
 };
 
 fn percentText(buf: *[64]u8, fraction: f64) []const u8 {
-    const sign: u8 = if (fraction > 0) '+' else '-';
-    const text = std.fmt.bufPrint(buf, "{c}{d:.1}%", .{ sign, @abs(fraction) * 100 }) catch return "n/a";
-    return if (std.mem.eql(u8, text[1..], "0.0%")) "0%" else text;
+    const percent = @abs(fraction) * 100;
+    if (percent < 0.05) return "0%";
+    if (percent >= 999.5e12) return ">999T%";
+    var w = Io.Writer.fixed(buf);
+    writePercent(&w, if (fraction > 0) '+' else '-', percent) catch return "n/a";
+    return w.buffered();
+}
+
+fn writePercent(w: *Io.Writer, sign: u8, percent: f64) !void {
+    try w.writeByte(sign);
+    if (percent < 999.95) return w.print("{d:.1}%", .{percent});
+    if (percent < 9999.5) return w.print("{d:.0}%", .{percent});
+    const scaled = scaleUnit(percent, .count);
+    try printNum3SigFigs(w, scaled.val);
+    try w.print("{s}%", .{scaled.suffix});
 }
 
 const UnitAlign = enum { left, right };
@@ -1252,7 +1265,7 @@ fn runMeasuredSample(
     bar: ?*progress.ProgressBar,
 ) !MeasuredSample {
     var perf_fds: [perf_measurements.len]fd_t = @splat(-1);
-    try openPerfGroup(&perf_fds);
+    try openPerfGroup(io, &perf_fds);
     defer closePerfFds(&perf_fds);
 
     try resetPerfGroupBeforeSample(perf_fds[0]);
@@ -1520,6 +1533,8 @@ fn benchmarkCommands(
     bar: ?*progress.ProgressBar,
     stderr_w: *Io.Writer,
 ) !StopReason {
+    checkPerfCounters(io) catch return error.CliReported;
+
     const command_count = commands.len;
     for (0..config.warmup) |warmup_round| {
         const rounds_before_measurement = config.warmup - warmup_round;
@@ -1583,16 +1598,6 @@ fn benchmarkCommands(
         try b.clear();
         try stderr_w.writeAll("\n");
         try stderr_w.flush();
-    }
-
-    for (commands) |command| {
-        if (command.sample_count == 0) {
-            std.debug.print("\nerror: no samples collected for '{s}' (try longer --duration or more --min-samples)\n", .{
-                command.raw_cmd,
-            });
-            printCollectionNotesOnStop(stderr_w, commands);
-            return error.CliReported;
-        }
     }
     return if (completed_rounds == config.max_samples) .max_samples else .duration;
 }
@@ -2686,37 +2691,27 @@ fn perfIoctlSkipLimit(max_samples: u64) u32 {
     return @intCast(@max(perf_ioctl_skip_limit_min, @min(scaled, perf_ioctl_skip_limit_max)));
 }
 
-fn printPerfReadFailure(failure: PerfReadFailure) void {
+fn writePerfReadFailure(w: *Io.Writer, failure: PerfReadFailure) !void {
     const counter_name = perf_measurements[failure.counter_index].name;
     switch (failure.reason) {
         .read => |err| switch (err) {
-            error.ShortPerfRead => {
-                std.debug.print(
-                    "\nerror: incomplete read from perf counter '{s}' (expected {d} bytes)\n",
-                    .{ counter_name, @sizeOf(PerfCounterRead) },
-                );
-                std.debug.print(
-                    \\hint: perf counter was reset or closed before the value could be read; close other perf tools or try again
-                    \\
-                , .{});
-            },
-            else => std.debug.print(
-                "\nerror: cannot read perf counter '{s}': {t}\n",
-                .{ counter_name, err },
+            error.ShortPerfRead => try w.print(
+                "\nerror: incomplete read from perf counter '{s}' (expected {d} bytes)\n" ++
+                    "hint: perf counter was reset or closed before the value could be read; close other perf tools or try again\n",
+                .{ counter_name, @sizeOf(PerfCounterRead) },
             ),
+            else => try w.print("\nerror: cannot read perf counter '{s}': {t}\n", .{ counter_name, err }),
         },
-        .schedule => |timing| {
-            if (timing.time_running == 0) {
-                std.debug.print(
-                    "\nerror: perf counter '{s}' never ran; the five counters may not fit on this CPU or another perf tool may be using them\n",
-                    .{counter_name},
-                );
-            } else {
-                std.debug.print(
-                    "\nerror: perf counter '{s}' ran for only {d} of {d} enabled ns; zebrac will not report an estimated count\n",
-                    .{ counter_name, timing.time_running, timing.time_enabled },
-                );
-            }
+        .schedule => |timing| if (timing.time_running == 0) {
+            try w.print(
+                "\nerror: perf counter '{s}' never ran; the five counters may not fit on this CPU or another perf tool may be using them\n",
+                .{counter_name},
+            );
+        } else {
+            try w.print(
+                "\nerror: perf counter '{s}' ran for only {d} of {d} enabled ns; zebrac will not report an estimated count\n",
+                .{ counter_name, timing.time_running, timing.time_enabled },
+            );
         },
     }
 }
@@ -2730,7 +2725,12 @@ fn printSampleMeasurementFailure(failure: SampleMeasurementFailure) void {
             };
             std.debug.print("\nerror: cannot finish perf measurement: {s}\n", .{detail});
         },
-        .perf_read => |read_failure| printPerfReadFailure(read_failure),
+        .perf_read => |read_failure| {
+            var buf: [512]u8 = undefined;
+            var text = Io.Writer.fixed(&buf);
+            writePerfReadFailure(&text, read_failure) catch {};
+            std.debug.print("{s}", .{text.buffered()});
+        },
         .missing_resource_usage => std.debug.print(
             "\nerror: wait4 returned no resource-use data for the measured target\n",
             .{},
@@ -2738,27 +2738,43 @@ fn printSampleMeasurementFailure(failure: SampleMeasurementFailure) void {
     }
 }
 
-fn printPerfOpenError(err: std.posix.PerfEventOpenError, counter_name: []const u8) void {
-    std.debug.print("\nerror: cannot open perf counter '{s}': ", .{counter_name});
-    switch (err) {
-        error.PermissionDenied => std.debug.print(
-            \\permission denied (check /proc/sys/kernel/perf_event_paranoid; try: echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid)
-            \\
-        , .{}),
-        error.ProcessResources => std.debug.print(
-            \\too many open perf events or file descriptors
-            \\
-        , .{}),
-        error.DeviceBusy => std.debug.print(
-            \\PMU is in exclusive use by another process
-            \\
-        , .{}),
-        error.EventNotSupported => std.debug.print(
-            \\counter not supported on this CPU
-            \\
-        , .{}),
-        else => |e| std.debug.print("{t}\n", .{e}),
+fn writePerfOpenFailure(
+    w: *Io.Writer,
+    failure: PerfGroupOpenFailure,
+    paranoid_level: ?i32,
+) !void {
+    try w.print("\nerror: cannot open perf counter '{s}': ", .{perf_measurements[failure.counter_index].name});
+    switch (failure.errno) {
+        .ACCES, .PERM => {
+            try w.writeAll("permission denied\nhint: ");
+            const level = paranoid_level orelse return w.print(
+                "zebrac needs kernel.perf_event_paranoid at {d} or lower; a container or security policy can also block perf_event_open\n",
+                .{perf_paranoid_limit},
+            );
+            if (level > perf_paranoid_limit) return w.print(
+                "kernel.perf_event_paranoid is {d}, and zebrac needs {d} or lower: sudo sysctl kernel.perf_event_paranoid={d}\n",
+                .{ level, perf_paranoid_limit, perf_paranoid_limit },
+            );
+            try w.print(
+                "kernel.perf_event_paranoid is {d}, which is low enough; a container or security policy may block perf_event_open\n",
+                .{level},
+            );
+        },
+        .NOENT, .NODEV, .OPNOTSUPP => try w.writeAll("counter not supported on this CPU; virtual machines often hide CPU counters\n"),
+        .INVAL => try w.writeAll("the kernel refused it; this CPU may not support it, or not all five counters together\n"),
+        .NOSYS => try w.writeAll("this kernel has no perf_event_open\n"),
+        .BUSY => try w.writeAll("PMU is in exclusive use by another process\n"),
+        .MFILE => try w.writeAll("the process has too many open files\n"),
+        .NFILE => try w.writeAll("the system has too many open files\n"),
+        .NOMEM => try w.writeAll("the kernel has no memory left for it\n"),
+        else => |errno| try w.print("unexpected kernel error {t}\n", .{errno}),
     }
+}
+
+fn readPerfParanoidLevel(io: Io) ?i32 {
+    var buf: [16]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, "/proc/sys/kernel/perf_event_paranoid", &buf) catch return null;
+    return std.fmt.parseInt(i32, std.mem.trim(u8, text, " \n"), 10) catch null;
 }
 
 fn perfEventAttrForGroupMember(config: PERF.COUNT.HW, is_leader: bool) std.os.linux.perf_event_attr {
@@ -2787,15 +2803,15 @@ fn closePerfFds(fds: []fd_t) void {
 
 const PerfGroupOpenFailure = struct {
     counter_index: usize,
-    err: std.posix.PerfEventOpenError,
+    errno: std.os.linux.E,
 };
 
 fn openPerfEvent(
     _: void,
     attr: *std.os.linux.perf_event_attr,
     group_fd: fd_t,
-) std.posix.PerfEventOpenError!fd_t {
-    return std.posix.perf_event_open(attr, 0, -1, group_fd, PERF.FLAG.FD_CLOEXEC);
+) usize {
+    return std.os.linux.perf_event_open(attr, 0, -1, group_fd, PERF.FLAG.FD_CLOEXEC);
 }
 
 fn openPerfGroupWith(
@@ -2805,19 +2821,30 @@ fn openPerfGroupWith(
 ) ?PerfGroupOpenFailure {
     for (perf_measurements, fds, 0..) |measurement, *perf_fd, i| {
         var attr = perfEventAttrForGroupMember(measurement.config, i == 0);
-        perf_fd.* = open_fn(context, &attr, fds[0]) catch |err| {
+        const rc = open_fn(context, &attr, fds[0]);
+        const errno = std.os.linux.errno(rc);
+        if (errno != .SUCCESS) {
             closePerfFds(fds);
-            return .{ .counter_index = i, .err = err };
-        };
+            return .{ .counter_index = i, .errno = errno };
+        }
+        perf_fd.* = @intCast(rc);
     }
     return null;
 }
 
-fn openPerfGroup(fds: *[perf_measurements.len]fd_t) error{PerfOpenFailed}!void {
-    if (openPerfGroupWith(fds, {}, openPerfEvent)) |failure| {
-        printPerfOpenError(failure.err, perf_measurements[failure.counter_index].name);
-        return error.PerfOpenFailed;
-    }
+fn openPerfGroup(io: Io, fds: *[perf_measurements.len]fd_t) error{PerfOpenFailed}!void {
+    const failure = openPerfGroupWith(fds, {}, openPerfEvent) orelse return;
+    var buf: [512]u8 = undefined;
+    var text = Io.Writer.fixed(&buf);
+    writePerfOpenFailure(&text, failure, readPerfParanoidLevel(io)) catch {};
+    std.debug.print("{s}", .{text.buffered()});
+    return error.PerfOpenFailed;
+}
+
+fn checkPerfCounters(io: Io) error{PerfOpenFailed}!void {
+    var perf_fds: [perf_measurements.len]fd_t = @splat(-1);
+    try openPerfGroup(io, &perf_fds);
+    closePerfFds(&perf_fds);
 }
 
 const PerfReadResult = union(enum) {
@@ -3168,6 +3195,11 @@ fn changesFill(each: ?Change) Command.Changes {
     var out: Command.Changes = .{};
     inline for (comptime std.meta.fieldNames(Command.Changes)) |field| @field(out, field) = each;
     return out;
+}
+
+fn expectPercent(want: []const u8, fraction: f64) !void {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(want, percentText(&buf, fraction));
 }
 
 fn expectChangeCell(cell: ChangeCell, change: []const u8, range: []const u8, clear: bool) !void {
@@ -4214,6 +4246,67 @@ test "[failure] - [resource use]: missing wait4 data is not a zero sample" {
     try std.testing.expectEqual(@as(u64, 1), nonzero.major_faults);
 }
 
+fn kernelErrorForTest(errno: std.os.linux.E) usize {
+    return @bitCast(-@as(isize, @intFromEnum(errno)));
+}
+
+test "[failure] - [perf group open]: gives every kernel answer its own exact message" {
+    const denied = "permission denied\nhint: ";
+    const unsupported = "counter not supported on this CPU; virtual machines often hide CPU counters\n";
+    const cases = [_]struct { errno: std.os.linux.E, level: ?i32 = 2, want: []const u8 }{
+        .{ .errno = .ACCES, .level = 4, .want = denied ++ "kernel.perf_event_paranoid is 4, and zebrac needs 2 or lower: sudo sysctl kernel.perf_event_paranoid=2\n" },
+        .{ .errno = .PERM, .level = 3, .want = denied ++ "kernel.perf_event_paranoid is 3, and zebrac needs 2 or lower: sudo sysctl kernel.perf_event_paranoid=2\n" },
+        .{ .errno = .ACCES, .level = 2, .want = denied ++ "kernel.perf_event_paranoid is 2, which is low enough; a container or security policy may block perf_event_open\n" },
+        .{ .errno = .PERM, .level = -1, .want = denied ++ "kernel.perf_event_paranoid is -1, which is low enough; a container or security policy may block perf_event_open\n" },
+        .{ .errno = .ACCES, .level = null, .want = denied ++ "zebrac needs kernel.perf_event_paranoid at 2 or lower; a container or security policy can also block perf_event_open\n" },
+        .{ .errno = .NOENT, .want = unsupported },
+        .{ .errno = .NODEV, .want = unsupported },
+        .{ .errno = .OPNOTSUPP, .want = unsupported },
+        .{ .errno = .INVAL, .want = "the kernel refused it; this CPU may not support it, or not all five counters together\n" },
+        .{ .errno = .NOSYS, .want = "this kernel has no perf_event_open\n" },
+        .{ .errno = .BUSY, .want = "PMU is in exclusive use by another process\n" },
+        .{ .errno = .MFILE, .want = "the process has too many open files\n" },
+        .{ .errno = .NFILE, .want = "the system has too many open files\n" },
+        .{ .errno = .NOMEM, .want = "the kernel has no memory left for it\n" },
+        .{ .errno = .NOSPC, .want = "unexpected kernel error NOSPC\n" },
+    };
+    for (cases) |c| {
+        var buf: [512]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try writePerfOpenFailure(&w, .{ .counter_index = 3, .errno = c.errno }, c.level);
+        const start = "\nerror: cannot open perf counter 'cache_misses': ";
+        try std.testing.expectStringStartsWith(w.buffered(), start);
+        try std.testing.expectEqualStrings(c.want, w.buffered()[start.len..]);
+    }
+}
+
+test "[failure] - [perf counters]: names a counter that ran in part, never ran, or was cut short" {
+    const cases = [_]struct { reason: @FieldType(PerfReadFailure, "reason"), want: []const u8 }{
+        .{
+            .reason = .{ .schedule = .{ .time_enabled = 900, .time_running = 0 } },
+            .want = "\nerror: perf counter 'instructions' never ran; the five counters may not fit on this CPU or another perf tool may be using them\n",
+        },
+        .{
+            .reason = .{ .schedule = .{ .time_enabled = std.math.maxInt(u64), .time_running = std.math.maxInt(u64) - 1 } },
+            .want = "\nerror: perf counter 'instructions' ran for only 18446744073709551614 of 18446744073709551615 enabled ns; zebrac will not report an estimated count\n",
+        },
+        .{
+            .reason = .{ .read = error.ShortPerfRead },
+            .want = "\nerror: incomplete read from perf counter 'instructions' (expected 24 bytes)\nhint: perf counter was reset or closed before the value could be read; close other perf tools or try again\n",
+        },
+        .{
+            .reason = .{ .read = error.InputOutput },
+            .want = "\nerror: cannot read perf counter 'instructions': InputOutput\n",
+        },
+    };
+    for (cases) |c| {
+        var buf: [512]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try writePerfReadFailure(&w, .{ .counter_index = 1, .reason = c.reason });
+        try std.testing.expectEqualStrings(c.want, w.buffered());
+    }
+}
+
 test "[failure] - [perf group open]: closes earlier file descriptors after a later open fails" {
     var first_pipe: [2]fd_t = undefined;
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.pipe(&first_pipe)));
@@ -4234,13 +4327,13 @@ test "[failure] - [perf group open]: closes earlier file descriptors after a lat
             self: *@This(),
             _: *std.os.linux.perf_event_attr,
             _: fd_t,
-        ) std.posix.PerfEventOpenError!fd_t {
+        ) usize {
             const i = self.next;
             self.next += 1;
-            if (i == self.fail_at) return error.EventNotSupported;
+            if (i == self.fail_at) return kernelErrorForTest(.NOENT);
             const fd = self.fds[i];
             self.fds[i] = -1;
-            return fd;
+            return @intCast(fd);
         }
     }{
         .fds = .{ first_pipe[0], second_pipe[0], -1, -1, -1 },
@@ -4255,7 +4348,7 @@ test "[failure] - [perf group open]: closes earlier file descriptors after a lat
     const failure = openPerfGroupWith(&perf_fds, &fake, @TypeOf(fake).open).?;
 
     try std.testing.expectEqual(@as(usize, 2), failure.counter_index);
-    try std.testing.expectEqual(error.EventNotSupported, failure.err);
+    try std.testing.expectEqual(std.os.linux.E.NOENT, failure.errno);
     try std.testing.expectEqual(@as(usize, 3), fake.next);
     for (perf_fds) |fd| try std.testing.expectEqual(@as(fd_t, -1), fd);
     try std.testing.expectEqual(
@@ -4813,6 +4906,36 @@ test "[regression] - [run input]: command and sample errors win before duration 
     }
 }
 
+test "[edge] - [change text]: stays short and exact at every step of the scale" {
+    const cases = [_]struct { percent: f64, want: []const u8 }{
+        .{ .percent = 0, .want = "0%" },
+        .{ .percent = 0.049, .want = "0%" },
+        .{ .percent = -0.049, .want = "0%" },
+        .{ .percent = 0.051, .want = "+0.1%" },
+        .{ .percent = -0.051, .want = "-0.1%" },
+        .{ .percent = -99.96, .want = "-100.0%" },
+        .{ .percent = 771.4, .want = "+771.4%" },
+        .{ .percent = 999.94, .want = "+999.9%" },
+        .{ .percent = 999.96, .want = "+1000%" },
+        .{ .percent = 1634.7, .want = "+1635%" },
+        .{ .percent = 9999.4, .want = "+9999%" },
+        .{ .percent = 10_000, .want = "+10.0K%" },
+        .{ .percent = 546_182.2, .want = "+546K%" },
+        .{ .percent = 5_461_822, .want = "+5.46M%" },
+        .{ .percent = 7.25e9, .want = "+7.25G%" },
+        .{ .percent = 9.99e14, .want = "+999T%" },
+        .{ .percent = 1e15, .want = ">999T%" },
+        .{ .percent = std.math.inf(f64), .want = ">999T%" },
+    };
+    for (cases) |c| try expectPercent(c.want, c.percent / 100);
+
+    var fraction: f64 = 1e-4;
+    while (fraction < 1e19) : (fraction *= 1.0007) {
+        var buf: [64]u8 = undefined;
+        try std.testing.expect(percentText(&buf, fraction).len <= 8);
+    }
+}
+
 test "[edge] - [run input]: the default minimum gives way to a lower maximum" {
     const cases = [_]struct { max_samples: u64, want: u64 }{
         .{ .max_samples = 0, .want = 1 },
@@ -5186,63 +5309,63 @@ const ExpectedReportsForTest = struct {
     ;
     const ab =
         \\Benchmark 1 (100 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max     outliers     change        95% range
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs    1  (1%)         0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB   0  (0%)         0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)         0%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00     0  (0%)        n/a
-        \\  cpu_cycles          584K ± 233K      334K … 795K     2  (2%)         0%
-        \\  instructions        999K ± 0.00      999K … 999K     0  (0%)         0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K    0  (0%)         0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00     0  (0%)        n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0     0  (0%)         0%
+        \\  measurement         mean ± σ          min … max     outliers   change      95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs    1  (1%)       0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB   0  (0%)       0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)       0%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00     0  (0%)      n/a
+        \\  cpu_cycles          584K ± 233K      334K … 795K     2  (2%)       0%
+        \\  instructions        999K ± 0.00      999K … 999K     0  (0%)       0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K    0  (0%)       0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00     0  (0%)      n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0     0  (0%)       0%
         \\Benchmark 2 (100 runs, 3 failed): demo --mode beta
-        \\  measurement         mean ± σ          min … max     outliers     change        95% range
-        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms  12 (12%)    +127.6%    +126.6% … +128.6%
-        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB   0  (0%)     -13.8%     -14.8% … -12.8%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)         0%      -1.0% … +1.0%
-        \\  major_faults        1.00 ± 0.50      0.00 … 3.00     0  (0%)        n/a
-        \\  cpu_cycles          584M ± 233M      334M … 795M     0  (0%)  +99900.0%  +99899.0% … +99901.0%
-        \\  instructions       1.00M ± 0.00     1.00M … 1.00M    0  (0%)         0%      -1.0% … +1.0%
-        \\  cache_references     250 ± 25.0       200 … 300      0  (0%)     -97.5%     -98.5% … -96.5%
-        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00     0  (0%)        n/a
-        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K    0  (0%)  +99900.0%  +99899.0% … +99901.0%
+        \\  measurement         mean ± σ          min … max     outliers   change      95% range
+        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms  12 (12%)  +127.6%  +126.6% … +128.6%
+        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB   0  (0%)   -13.8%   -14.8% … -12.8%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0     0  (0%)       0%    -1.0% … +1.0%
+        \\  major_faults        1.00 ± 0.50      0.00 … 3.00     0  (0%)      n/a
+        \\  cpu_cycles          584M ± 233M      334M … 795M     0  (0%)  +99.9K%  +99.9K% … +99.9K%
+        \\  instructions       1.00M ± 0.00     1.00M … 1.00M    0  (0%)       0%    -1.0% … +1.0%
+        \\  cache_references     250 ± 25.0       200 … 300      0  (0%)   -97.5%   -98.5% … -96.5%
+        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00     0  (0%)      n/a
+        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K    0  (0%)  +99.9K%  +99.9K% … +99.9K%
         \\
     ;
     const three =
         \\Benchmark 1 (10000 runs): demo --mode alpha
-        \\  measurement         mean ± σ          min … max       outliers         change            95% range
-        \\  wall_time          659µs ± 27.8µs   638µs … 719µs      1  (0%)             0%
-        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB     0  (0%)             0%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)             0%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
-        \\  cpu_cycles          584K ± 233K      334K … 795K       2  (0%)             0%
-        \\  instructions        999K ± 0.00      999K … 999K       0  (0%)             0%
-        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K      0  (0%)             0%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)             0%
+        \\  measurement         mean ± σ          min … max       outliers   change      95% range
+        \\  wall_time          659µs ± 27.8µs   638µs … 719µs      1  (0%)       0%
+        \\  peak_rss          1.16MB ± 23.2KB  1.15MB … 1.22MB     0  (0%)       0%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)       0%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)      n/a
+        \\  cpu_cycles          584K ± 233K      334K … 795K       2  (0%)       0%
+        \\  instructions        999K ± 0.00      999K … 999K       0  (0%)       0%
+        \\  cache_references   10.0K ± 10.0     9.99K … 10.0K      0  (0%)       0%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)      n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)       0%
         \\Benchmark 2 (10000 runs): demo --mode beta
-        \\  measurement         mean ± σ          min … max       outliers         change            95% range
-        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms    12  (0%)        +127.6%        +126.6% … +128.6%
-        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB     0  (0%)         -13.8%         -14.8% … -12.8%
-        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)             0%          -1.0% … +1.0%
-        \\  major_faults        1.00 ± 0.50      0.00 … 3.00       0  (0%)            n/a
-        \\  cpu_cycles          584M ± 233M      334M … 795M       0  (0%)      +99900.0%      +99899.0% … +99901.0%
-        \\  instructions       1.00M ± 0.00     1.00M … 1.00M      0  (0%)             0%          -1.0% … +1.0%
-        \\  cache_references     250 ± 25.0       200 … 300        0  (0%)         -97.5%         -98.5% … -96.5%
-        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00       0  (0%)            n/a
-        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K      0  (0%)      +99900.0%      +99899.0% … +99901.0%
+        \\  measurement         mean ± σ          min … max       outliers   change      95% range
+        \\  wall_time         1.50ms ± 100µs   1.00ms … 2.00ms    12  (0%)  +127.6%  +126.6% … +128.6%
+        \\  peak_rss          1.00MB ± 500      999KB … 1.00MB     0  (0%)   -13.8%   -14.8% … -12.8%
+        \\  minor_faults        62.3 ± 0.58      60.0 … 63.0       0  (0%)       0%    -1.0% … +1.0%
+        \\  major_faults        1.00 ± 0.50      0.00 … 3.00       0  (0%)      n/a
+        \\  cpu_cycles          584M ± 233M      334M … 795M       0  (0%)  +99.9K%  +99.9K% … +99.9K%
+        \\  instructions       1.00M ± 0.00     1.00M … 1.00M      0  (0%)       0%    -1.0% … +1.0%
+        \\  cache_references     250 ± 25.0       200 … 300        0  (0%)   -97.5%   -98.5% … -96.5%
+        \\  cache_misses        1.25 ± 1.00      0.00 … 4.00       0  (0%)      n/a
+        \\  branch_misses      9.00K ± 2.00K    5.00K … 12.0K      0  (0%)  +99.9K%  +99.9K% … +99.9K%
         \\Benchmark 3 (10000 runs, 10000 failed): demo --mode gamma
-        \\  measurement         mean ± σ          min … max       outliers         change            95% range
-        \\  wall_time          3.60s ± 600ms   1.00ms … 1.00m      0  (0%)     +546182.2%     +546181.2% … +546183.2%
-        \\  peak_rss          1.10GB ± 1.00MB  1.05GB … 1.15GB  1200 (12%)      +94727.6%      +94726.6% … +94728.6%
-        \\  minor_faults         620 ± 5.00       600 … 640        0  (0%)        +895.2%        +894.2% … +896.2%
-        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
-        \\  cpu_cycles          42.0 ± 0.00      42.0 … 42.0       0  (0%)        -100.0%        -101.0% … -99.0%
-        \\  instructions       1.00T ± 1.00G     900G … 1.10T      0  (0%)  +100050025.1%  +100050024.1% … +100050026.1%
-        \\  cache_references    9.00 ± 3.00      1.00 … 15.0       0  (0%)         -99.9%        -100.9% … -98.9%
-        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)            n/a
-        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)             0%          -1.0% … +1.0%
+        \\  measurement         mean ± σ          min … max       outliers   change      95% range
+        \\  wall_time          3.60s ± 600ms   1.00ms … 1.00m      0  (0%)   +546K%   +546K% … +546K%
+        \\  peak_rss          1.10GB ± 1.00MB  1.05GB … 1.15GB  1200 (12%)  +94.7K%  +94.7K% … +94.7K%
+        \\  minor_faults         620 ± 5.00       600 … 640        0  (0%)  +895.2%  +894.2% … +896.2%
+        \\  major_faults        0.00 ± 0.00      0.00 … 0.00       0  (0%)      n/a
+        \\  cpu_cycles          42.0 ± 0.00      42.0 … 42.0       0  (0%)  -100.0%  -101.0% … -99.0%
+        \\  instructions       1.00T ± 1.00G     900G … 1.10T      0  (0%)   +100M%   +100M% … +100M%
+        \\  cache_references    9.00 ± 3.00      1.00 … 15.0       0  (0%)   -99.9%  -100.9% … -98.9%
+        \\  cache_misses        0.00 ± 0.00      0.00 … 0.00       0  (0%)      n/a
+        \\  branch_misses       9.00 ± 2.00      5.00 … 12.0       0  (0%)       0%    -1.0% … +1.0%
         \\
     ;
 };

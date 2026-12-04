@@ -51,8 +51,8 @@ const max_samples_hard_cap_phrase = std.fmt.comptimePrint("hard cap {d}", .{max_
 const max_samples_default_bracket = std.fmt.comptimePrint("[{d}]", .{max_samples_cap});
 
 const usage_rest =
-    \\Linux only. Runs your command in a loop and reads perf counters.
-    \\Wall time, peak RSS, page faults, and five hardware counters per sample.
+    \\Linux only. Runs each command many times and reports wall time, peak
+    \\memory, page faults, and five CPU counters.
     \\
     \\Fork of poop by Andrew Kelley: https://github.com/andrewrk/poop
     \\
@@ -61,88 +61,58 @@ const usage_rest =
     \\
     \\Commands:
     \\  One program and its arguments, written as a single string. Zebrac
-    \\  does not start /bin/sh. It splits the string itself (see Quoting).
-    \\  Program paths with spaces need quotes inside the command string.
-    \\  Zebrac waits only for the program it starts. If that program starts
-    \\  background work, it must wait for that work before it exits. Otherwise
-    \\  the work can overlap later samples. Linux wait4 RSS and faults can
-    \\  include descendants that the command waited for. RSS is a maximum,
-    \\  not total simultaneous memory for the process tree. Memory inherited
-    \\  before exec can also set the RSS high-water mark.
+    \\  starts it directly, without a shell (see Quoting). With two or more
+    \\  commands, the first is the baseline.
+    \\
+    \\  Zebrac waits only for the program it starts. Work that the program
+    \\  leaves in the background can overlap later samples.
     \\
     \\  All runs share zebrac's standard input, warmups included. The first
-    \\  run that reads it uses it up, and later runs see its end. Give the
-    \\  command a file name instead, or open the file in every run:
+    \\  run that reads it uses it up. Let every run open its own input:
     \\    zebrac "sh -c 'sha256sum < data.bin'"
     \\
-    \\  Two or more commands: first is the baseline, rest show change.
+    \\What gets measured, in every run:
+    \\  wall_time         from just before the start until the program ends
+    \\  peak_rss          largest memory of one process, not their sum
+    \\  minor_faults      page faults without I/O
+    \\  major_faults      page faults with I/O; the table leaves the row out
+    \\                    when every command has none
+    \\  cpu_cycles        the CPU counters cover user-mode work only
+    \\  instructions
+    \\  cache_references  usually the last-level cache, but this differs
+    \\  cache_misses      between CPUs, so compare on one machine only
+    \\  branch_misses
     \\
-    \\What gets measured (each measured run):
-    \\  wall_time        elapsed time, nanoseconds
-    \\  peak_rss         peak resident set size, bytes
-    \\  minor_faults     page faults not requiring I/O
-    \\  major_faults     page faults requiring I/O (table row hidden
-    \\                   only when every command's max is 0; always in JSON)
-    \\  cpu_cycles       perf hardware counter
-    \\  instructions     perf hardware counter
-    \\  cache_references perf hardware counter
-    \\  cache_misses     perf hardware counter
-    \\  branch_misses    perf hardware counter
-    \\
-    \\  The five counters cover user-mode work only. Time in the kernel is
-    \\  part of wall_time but not of cpu_cycles.
+    \\  Memory and faults include children that the program waited for.
     \\
     \\Sampling:
-    \\  Commands run in complete rounds. Each round runs every command once
-    \\  in a changing order. This spreads positions and which command ran
-    \\  just before another command. Warmups use the same order, have no
-    \\  counters, and are not counted. Measured rounds continue until
-    \\  min-samples and --duration are both met, or max-samples stops them
-    \\  (hard cap 10000). A slow command may run past the duration to reach
-    \\  the minimum or finish a round.
+    \\  Commands run in rounds. Each round runs every command once, in a
+    \\  changing order. Warmup rounds come first and are not measured.
     \\
-    \\  With two or more commands, the total time budget is --duration times
-    \\  the number of commands. The clock starts after warmups. Zebrac finishes
-    \\  a round before checking time, so every command has the same count and
-    \\  appears in every completed round. Equal min/max limits give an exact
-    \\  sample count.
-    \\  min/max-samples must be at least 1; min above max: exit before
-    \\  spawn. Notes (clamp, one sample, 2+ metric outlier rate, --warmup 0)
-    \\  print on stderr once before the results table.
-    \\  Non-TTY stderr skips the progress bar during sampling; the results
-    \\  table still prints unless -q.
-    \\
-    \\  -f (--allow-failures): a non-zero exit during warmup or measurement
-    \\  does not stop the benchmark. Failed measured runs stay in means.
-    \\  Warmup failures are not counted in failed_sample_count. wall_time ends
-    \\  when the program exits; reading any remaining stderr afterward is not
-    \\  included. Every run uses the same limited stderr capture and waiting
-    \\  code.
-    \\  After normal collection, the first measured failure per command
-    \\  prints captured stderr; later failures print one summary. If an
-    \\  error stops collection, saved failure text prints before exit.
-    \\  Table header and --json report failed_sample_count.
+    \\  Rounds go on until --min-samples and --duration are both reached, or
+    \\  until --max-samples (hard cap 10000). With several commands, the time
+    \\  budget is --duration times their number. A round is always finished,
+    \\  so every command gets the same number of samples. Equal limits give
+    \\  an exact count.
     \\
     \\Options:
     \\  Sampling:
-    \\    -d, --duration <ms>      base sampling time [5000]
+    \\    -d, --duration <ms>      time budget per command [5000]
     \\    -i, --min-samples <n>    minimum measured runs per command [6]
     \\    -a, --max-samples <n>    maximum measured runs per command [10000]
     \\    -w, --warmup <n>         unmeasured runs before sampling [3]
+    \\    -f, --allow-failures     keep runs that exit with an error, count
+    \\                             them, and print the first one's stderr
     \\
     \\  Output:
     \\    --color <mode>           auto, never, or ansi [auto]
     \\    -q, --quiet              no progress bar or results table
     \\    --json [<path>]          write results JSON [zebrac-results.json]
     \\    --json=<path>            same as --json <path>
-    \\                             (command text must be UTF-8)
     \\    --samples                with --json: add every measured sample
-    \\    -f, --allow-failures     keep sampling on non-zero exit
     \\
-    \\  Operand separator:
+    \\  Other:
     \\    --                       end options; following args are commands
-    \\
-    \\  Information:
     \\    -h, --help               show this help
     \\    --version                show version
     \\
@@ -152,44 +122,31 @@ const usage_rest =
     \\  foo\ bar      backslash escapes the next character (outside quotes)
     \\  $VAR, backticks, and globs stay literal. Pipes and redirects do not run.
     \\
-    \\  Examples:
-    \\    zebrac "'./build/my app'" "'./build/my app' --release"
-    \\    zebrac "curl -s https://example.com"
-    \\
     \\Comparison (two or more commands):
-    \\  Each command keeps its own samples and summary. The first command is
-    \\  the baseline. Each later command is compared with it inside every
-    \\  round, so a slow moment reaches both. The change is the typical ratio
-    \\  of the two values, as a signed percentage:
-    \\    +N%   more of that measurement
-    \\    -N%   less of that measurement
-    \\  It can differ from the ratio of the two printed means.
+    \\  Each command is compared with the first one inside every round. The
+    \\  change is the typical ratio of the two values: +N% is more of that
+    \\  measurement, -N% is less. It can differ from the ratio of the two
+    \\  printed means. Only for wall_time does more always mean slower.
     \\
-    \\  The 95% range tells how far to trust the change: about 95 of 100 such
-    \\  ranges hold the true change. A range that holds 0% shows no clear
-    \\  difference. It needs 6 samples, and it is not widened when several
-    \\  commands are compared.
+    \\  About 95 of 100 such 95% ranges hold the true change. A range that
+    \\  holds 0% shows no clear difference. It needs 6 samples, and it is not
+    \\  widened when several commands are compared.
     \\
-    \\  For wall_time only, more means slower and less means faster. For
-    \\  memory, faults, instructions, and hardware counters, the sign does
-    \\  not by itself mean better or worse.
-    \\
-    \\  With fewer than two samples per command, all tables show n/a. So does
-    \\  a metric with a 0 in any round.
-    \\  One sample cannot estimate spread. The table shows n/a for it, and
-    \\  std_dev in the JSON is 0.
+    \\  n/a means that a value cannot be computed: with fewer than two
+    \\  samples, or for a change when any round has a 0.
     \\
     \\Environment:
     \\  NO_COLOR          if set (even empty), disables color in auto mode
     \\  CLICOLOR_FORCE    if set (even empty), forces color in auto mode
     \\
     \\Requirements:
-    \\  Linux, perf_event_open. Not macOS or Windows. A denied perf counter
-    \\  names perf_event_paranoid and prints a sysctl hint.
+    \\  Linux with CPU counters, which virtual machines often hide. The
+    \\  setting kernel.perf_event_paranoid must be 2 or lower.
     \\
     \\Examples:
     \\  zebrac ./app-old ./app-new
     \\  zebrac --duration 2000 --warmup 5 './myapp --flag'
+    \\  zebrac "'./build/my app'" "'./build/my app' --release"
     \\  zebrac --json -- './myapp'
     \\  zebrac --quiet --json ./ci.json './myapp'
     \\
@@ -249,31 +206,38 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = version_line },
         .{ .haystack = usage_text, .needle = "first is the baseline" },
         .{ .haystack = usage_text, .needle = "waits only for the program it starts" },
-        .{ .haystack = usage_text, .needle = "include descendants that the command waited for" },
-        .{ .haystack = usage_text, .needle = "not total simultaneous memory" },
-        .{ .haystack = usage_text, .needle = "before exec can also set the RSS high-water mark" },
+        .{ .haystack = usage_text, .needle = "can overlap later samples" },
         .{ .haystack = usage_text, .needle = "share zebrac's standard input" },
+        .{ .haystack = usage_text, .needle = "largest memory of one process, not their sum" },
+        .{ .haystack = usage_text, .needle = "include children that the program waited for" },
+        .{ .haystack = usage_text, .needle = "leaves the row out" },
         .{ .haystack = usage_text, .needle = "cover user-mode work only" },
-        .{ .haystack = usage_text, .needle = "perf_event_paranoid" },
-        .{ .haystack = usage_text, .needle = "--version" },
+        .{ .haystack = usage_text, .needle = "compare on one machine only" },
+        .{ .haystack = usage_text, .needle = "Each round runs every command once" },
+        .{ .haystack = usage_text, .needle = "both reached" },
+        .{ .haystack = usage_text, .needle = "--duration times their number" },
+        .{ .haystack = usage_text, .needle = "same number of samples" },
+        .{ .haystack = usage_text, .needle = "Equal limits give" },
+        .{ .haystack = usage_text, .needle = "count\n                             them, and print the first one's stderr" },
         .{ .haystack = usage_text, .needle = "--samples" },
-        .{ .haystack = usage_text, .needle = "NO_COLOR" },
-        .{ .haystack = usage_text, .needle = "saved failure text prints before exit" },
-        .{ .haystack = usage_text, .needle = "more of that measurement" },
-        .{ .haystack = usage_text, .needle = "For wall_time only" },
-        .{ .haystack = usage_text, .needle = "about 95 of 100 such\n  ranges hold the true change" },
-        .{ .haystack = usage_text, .needle = "fewer than two samples" },
-        .{ .haystack = usage_text, .needle = "all tables show n/a" },
-        .{ .haystack = usage_text, .needle = "a metric with a 0 in any round" },
-        .{ .haystack = usage_text, .needle = "One sample cannot estimate spread" },
+        .{ .haystack = usage_text, .needle = "--version" },
         .{ .haystack = usage_text, .needle = "Pipes and redirects do not run" },
+        .{ .haystack = usage_text, .needle = "typical ratio of the two values" },
+        .{ .haystack = usage_text, .needle = "Only for wall_time" },
+        .{ .haystack = usage_text, .needle = "About 95 of 100" },
+        .{ .haystack = usage_text, .needle = "needs 6 samples" },
+        .{ .haystack = usage_text, .needle = "fewer than two\n  samples" },
+        .{ .haystack = usage_text, .needle = "any round has a 0" },
+        .{ .haystack = usage_text, .needle = "NO_COLOR" },
+        .{ .haystack = usage_text, .needle = "virtual machines often hide" },
+        .{ .haystack = usage_text, .needle = "kernel.perf_event_paranoid must be 2 or lower" },
         .{ .haystack = usage_text, .needle = "zebrac --json -- './myapp'" },
+        .{ .haystack = usage_text, .needle = "https://github.com/andrewrk/poop" },
         .{
             .haystack = usage_text,
             .needle = "zebrac \"'./build/my app'\" \"'./build/my app' --release\"",
         },
         .{ .haystack = usage_text, .needle = max_samples_cap_text },
-        .{ .haystack = usage_text, .needle = "https://github.com/andrewrk/poop" },
         .{ .haystack = short_usage, .needle = "zebrac --help" },
     };
 

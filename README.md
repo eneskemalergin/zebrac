@@ -49,32 +49,32 @@ zebrac 'gzip -c data.txt' 'zstd -c data.txt'
 
 ```text
 Benchmark 1 (18 runs): gzip -c data.txt
-  measurement         mean ± σ          min … max     outliers    change       95% range
-  wall_time          501ms ± 19.7ms   478ms … 556ms    1  (6%)        0%
-  peak_rss          1.84MB ± 131KB   1.69MB … 1.96MB   0  (0%)        0%
-  minor_faults         210 ± 1.09       208 … 211      0  (0%)        0%
-  cpu_cycles         2.01G ± 38.4M    1.97G … 2.10G    2 (11%)        0%
-  instructions       2.20G ± 41.3     2.20G … 2.20G    1  (6%)        0%
-  cache_references    274M ± 8.30M     264M … 295M     2 (11%)        0%
-  cache_misses        549K ± 233K      219K … 1.10M    1  (6%)        0%
-  branch_misses      23.1M ± 87.1K    22.9M … 23.2M    0  (0%)        0%
+  measurement         mean ± σ          min … max     outliers   change      95% range
+  wall_time          501ms ± 19.7ms   478ms … 556ms    1  (6%)       0%
+  peak_rss          1.84MB ± 131KB   1.69MB … 1.96MB   0  (0%)       0%
+  minor_faults         210 ± 1.09       208 … 211      0  (0%)       0%
+  cpu_cycles         2.01G ± 38.4M    1.97G … 2.10G    2 (11%)       0%
+  instructions       2.20G ± 41.3     2.20G … 2.20G    1  (6%)       0%
+  cache_references    274M ± 8.30M     264M … 295M     2 (11%)       0%
+  cache_misses        549K ± 233K      219K … 1.10M    1  (6%)       0%
+  branch_misses      23.1M ± 87.1K    22.9M … 23.2M    0  (0%)       0%
 Benchmark 2 (18 runs): zstd -c data.txt
-  measurement         mean ± σ          min … max     outliers    change       95% range
-  wall_time         65.6ms ± 4.00ms  60.2ms … 73.5ms   0  (0%)    -86.9%    -87.4% … -86.5%
-  peak_rss          15.9MB ± 241KB   15.6MB … 16.2MB   0  (0%)   +771.4%   +719.3% … +788.0%
-  minor_faults       3.63K ± 0.98     3.63K … 3.64K    1  (6%)  +1634.7%  +1630.3% … +1639.0%
-  cpu_cycles          231M ± 12.6M     220M … 272M     2 (11%)    -88.6%    -88.8% … -88.4%
-  instructions        453M ± 44.7      453M … 453M     1  (6%)    -79.4%    -79.4% … -79.4%
-  cache_references   23.1M ± 330K     22.1M … 23.5M    1  (6%)    -91.5%    -91.7% … -91.4%
-  cache_misses       8.40M ± 126K     8.12M … 8.64M    2 (11%)  +1555.6%  +1240.6% … +1962.2%
-  branch_misses      1.29M ± 7.37K    1.28M … 1.31M    0  (0%)    -94.4%    -94.4% … -94.4%
+  measurement         mean ± σ          min … max     outliers   change      95% range
+  wall_time         65.6ms ± 4.00ms  60.2ms … 73.5ms   0  (0%)   -86.9%   -87.4% … -86.5%
+  peak_rss          15.9MB ± 241KB   15.6MB … 16.2MB   0  (0%)  +771.4%  +719.3% … +788.0%
+  minor_faults       3.63K ± 0.98     3.63K … 3.64K    1  (6%)   +1635%   +1630% … +1639%
+  cpu_cycles          231M ± 12.6M     220M … 272M     2 (11%)   -88.6%   -88.8% … -88.4%
+  instructions        453M ± 44.7      453M … 453M     1  (6%)   -79.4%   -79.4% … -79.4%
+  cache_references   23.1M ± 330K     22.1M … 23.5M    1  (6%)   -91.5%   -91.7% … -91.4%
+  cache_misses       8.40M ± 126K     8.12M … 8.64M    2 (11%)   +1556%   +1241% … +1962%
+  branch_misses      1.29M ± 7.37K    1.28M … 1.31M    0  (0%)   -94.4%   -94.4% … -94.4%
 ```
 
 Here `zstd` takes 87% less time than `gzip` and more than eight times the memory, and both ranges are far from 0%. The numbers depend on the machine and the file.
 
 ## Quick start
 
-zebrac runs on Linux and needs `perf_event_open` (if counters fail, `--help` mentions `perf_event_paranoid`).
+zebrac runs on Linux and needs CPU counters, which virtual machines often hide. The setting `kernel.perf_event_paranoid` must be 2 or lower. When a counter cannot be opened, zebrac says why before it runs anything.
 
 The [latest release](https://github.com/eneskemalergin/zebrac/releases/latest) has a ready-made static binary for each CPU type: `x86_64`, `aarch64`, `riscv64`, and `x86`. Download the archive for yours, unpack it, and run it. `SHA256SUMS` lists the checksums.
 
@@ -83,121 +83,94 @@ tar -xzf zebrac-*-linux.tar.gz
 ./zebrac ./app-old ./app-new
 ```
 
-Or build it with [Zig](https://ziglang.org/) 0.16.0:
+Or [build it](#build) with Zig. You pass one quoted command string per program, and the first one is the baseline. `zebrac --help` lists every option.
 
-```bash
-git clone https://github.com/eneskemalergin/zebrac
-cd zebrac
-zig build
-./zig-out/bin/zebrac ./app-old ./app-new
-```
+## How it samples
 
-You pass one quoted command string per program. With several commands, the first is the baseline and later ones show their change in the table. Warmups run first and are not measured. Zebrac then runs every command once per round in a changing order. Equal minimum and maximum sample limits give an exact count. With several commands, the time budget is `--duration` multiplied by the command count, and zebrac finishes the current round before stopping. Every command therefore keeps the same sample count. Flags and defaults: `zebrac --help`.
+Commands run in rounds. Each round runs every command once, in a changing order. Warmup rounds come first and are not measured. Rounds go on until `--min-samples` and `--duration` are both reached, or until `--max-samples`. With several commands, the time budget is `--duration` times their number. A round is always finished, so every command gets the same number of samples. Equal limits give an exact count. A progress bar shows meanwhile, if stderr is a terminal.
 
-While samples run, a progress bar prints on stderr when stderr is a TTY (unless you pass `-q`). Piping stdout alone does not hide it. The results table still shows unless you use `--quiet`.
-
-All command tables in one report share column widths, so the same fields line up across commands. A command with wider values can make the other tables wider too.
-
-## What it measures
-
-Nine fields per sample: `wall_time`, `peak_rss`, `minor_faults`, `major_faults`, and five perf counters (`cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, `branch_misses`). Wall time starts just before zebrac starts the program and ends when that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller. Each measured sample gets a new perf counter group. Zebrac rejects the counters unless the kernel reports that they ran for all of their enabled time. The counters cover user-mode work only: time in the kernel is part of `wall_time` but not of `cpu_cycles`. `perf stat -e cycles:u` counts the same way.
-
-`peak_rss` is the maximum RSS returned by Linux `wait4`, converted from KiB to bytes. It can include descendants the command waited for; it is not total simultaneous process-tree memory. Memory inherited before `exec` can also set the high-water mark, so a program that needs less than about 1 MB shows the memory of its start instead. Fault counts can include waited-for descendants. Minor faults require no I/O; major faults require I/O.
-
-Zebrac waits only for the program it starts. If that program starts background work, it must wait for the work before it exits. Otherwise the background process can overlap later samples. Waiting keeps that work inside the wall-time sample. Resource accounting and hardware counters need not cover the same processes or interval.
+zebrac waits only for the program it starts. Work that the program leaves in the background can overlap later samples, so let the program wait for it.
 
 All runs share zebrac's standard input, warmups included. The first run that reads it uses it up, and later runs see its end. To give every run the same data, name the file in the command, or open it there: `zebrac "sh -c 'sha256sum < data.bin'"`. The shell is then part of what you measure.
 
-`major_faults` drops out of the printed tables only if every command reported zero. JSON always keeps it. Each metric gets mean, σ, min, max, quartiles, and an outlier count. With two or more commands, each command keeps its own samples and summary.
+## What it measures
 
-Later commands are compared with the first one inside every round, so a slow moment on the machine reaches both. `change` is the typical ratio of the two values: `+N%` means more of that measurement and `-N%` means less. It can differ from the ratio of the two printed means. Only wall time maps directly to slower or faster.
+- `wall_time`: from just before zebrac starts the program until that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller.
+- `peak_rss`: the maximum resident memory that Linux `wait4` returns. It is the largest single process among the program and the children it waited for, not their sum. A program that needs less than about 1 MB shows the memory of its start instead.
+- `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none.
+- `cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, and `branch_misses`: CPU counters for user-mode work, as `perf stat -e cycles:u` counts it. Time in the kernel is part of `wall_time` but not of `cpu_cycles`.
 
-`95% range` tells how far to trust the change: about 95 of 100 such ranges hold the true change. When the range holds 0%, the runs show no clear difference, and more samples make it narrower. A range needs 6 samples, which is the default minimum. It is not widened when several commands are compared. If any command has fewer than two samples, every table shows `n/a`, and so does a metric with a zero in any round. The center is the Hodges-Lehmann estimate of the logarithms of the ratios, and the range is that of the signed-rank test.
+Every run gets new counters, and zebrac refuses a count that does not cover the whole run. The two cache events are the CPU's generic ones. They usually count the last-level cache, but this differs between CPUs, so compare them only on the same machine.
 
-For `n` sorted samples, `q1` and `q3` are the values at positions `n / 4` and `n - 1 - n / 4`, counted from zero with integer division. The median is the middle value; an even count takes the midpoint of the two middle values, rounded down. `[10, 20, 30, 40]` gives `q1 = 20`, `median = 25`, and `q3 = 30`. Outliers lie more than 1.5 times `q3 - q1` outside the quartiles; they are counted, never removed. Standard deviation uses the sample formula with divisor `n - 1`.
+## How it compares
 
-One sample cannot estimate spread. The table shows `n/a` for it, `std_dev` in the JSON is 0, and a note on stderr says so. A zero outlier count in a small sample does not establish stability.
+Later commands are compared with the first one inside every round, so a slow moment on the machine reaches both. `change` is the typical ratio of the two values: `+N%` means more of that measurement and `-N%` means less. It can differ from the ratio of the two printed means. Only for wall time does more always mean slower.
 
-Zebrac starts your program directly without `/bin/sh`. Paths with spaces need quoting ([below](#quoting)).
+About 95 of 100 such `95% range`s hold the true change. A range that holds 0% shows no clear difference, and more samples make it narrower. It needs 6 samples, which is the default minimum, and it is not widened when several commands are compared. The change is the Hodges-Lehmann estimate of the logarithms of the ratios, and the range is that of the signed-rank test.
+
+A change is `n/a` when a round has a zero, or when there are fewer than two samples. With one sample, σ is `n/a` too; in the JSON, `std_dev` is then 0.
+
+For `n` sorted samples, `q1` and `q3` are the values at positions `n / 4` and `n - 1 - n / 4`, counted from zero with integer division. The median is the middle value, or the midpoint of the two middle values rounded down. Outliers lie more than 1.5 times `q3 - q1` outside the quartiles; they are counted, never removed. σ is the sample standard deviation, with divisor `n - 1`.
 
 ## Examples
 
 ```bash
-# two builds; the change compares the second command with the first
+# two builds; the first is the baseline
 zebrac ./app-old ./app-new
 
-# exactly 20 measured runs and 3 unmeasured warmups per command
-zebrac --duration 0 --min-samples 20 --max-samples 20 --warmup 3 ./app-old ./app-new
+# exactly 20 measured runs and 3 warmups per command
+zebrac --min-samples 20 --max-samples 20 --warmup 3 ./app-old ./app-new
 
-# spaced executable path; inner quotes must reach zebrac
+# a path with a space; the inner quotes must reach zebrac
 zebrac "'./build/my app'" "'./build/my app' --release"
 
-# stop sampling after ~2s of wall time (still honors --min-samples)
-zebrac --duration 2000 'curl https://example.com'
+# CI: no table, only JSON
+zebrac --quiet --json ./ci-results.json './myapp'
 
-zebrac --warmup 10 --min-samples 20 './myapp'
+# keep runs that exit with an error, and count them
+zebrac --allow-failures './might-fail.sh' './baseline.sh'
 
-# CI: no table, write JSON
-zebrac --quiet --json ./ci-results.json --duration 5000 './myapp'
-
-# keep sampling when exit code != 0; count failed measured runs
-# after collection, print the first measured failure's stderr per command
-# report later measured failures as a count; exclude warmup failures
-zebrac -f './might-fail.sh' './baseline.sh'
-
-# operand looks like a flag; everything after -- is the command
-zebrac -d 500 -- '/bin/true --version'
+# everything after -- is a command
+zebrac --json -- './myapp'
 ```
 
 ## Quoting
 
-Your shell handles zebrac's flags. Each command string is split again inside zebrac before exec. Quotes needed by the command must remain inside that string:
+Your shell handles zebrac's options. zebrac then splits each command string itself, so quotes that the command needs must stay inside that string:
 
-- `foo bar` - two words; unquoted spaces, tabs, newlines, carriage returns, form feeds, and vertical tabs separate words
-- `'...'` and `"..."` - literal text, no escapes inside
-- `\x` - outside quotes, takes the next character literally (`\\` -> `\`)
-- `echo'hi'` - adjacent quote and text glue into one word (`echohi`)
+- `foo bar`: two words, separated by any unquoted white space
+- `'...'` and `"..."`: literal text, no escapes inside
+- `\x`: outside quotes, takes the next character literally (`\\` gives `\`)
+- `echo'hi'`: adjacent quote and text make one word (`echohi`)
 
-No `$VAR`, backticks, globs, pipes, or redirects.
+`$VAR`, backticks, globs, pipes, and redirects stay plain text.
 
 ## JSON output
 
-`--json` writes summaries to `zebrac-results.json` by default. When it comes before the command, use `--json -- './myapp'` so the command is not mistaken for a path. zebrac refuses a path that names a program. Use `--json=path` when the path starts with `-`.
+`--json` writes to `zebrac-results.json`, or to the path you name. Before a command, write `--json -- './myapp'`, so the command is not taken for a path. Use `--json=path` when the path starts with `-`.
 
-Zebrac checks the destination before the first run, so a mistyped path costs no benchmark. It finishes the JSON in the destination directory before it replaces the requested path. If writing fails, an existing regular file stays unchanged. A successful replacement keeps that file's permissions. The destination path itself is replaced, so a symlink at that path is not followed.
-
-The CLI table scales numbers (ms, KB) and compares commands. JSON keeps raw units (nanoseconds, bytes, counts). It always includes `major_faults` even when the table hid that row. Under `-f`, JSON has `failed_sample_count`; the table shows `(N runs, M failed)` when M > 0.
+zebrac checks the path before the first run and refuses one that names a program. It finishes the file next to its destination and then replaces the old one, so a failed write leaves the old file unchanged. The new file keeps the old one's permissions. A symlink at that path is replaced, not followed.
 
 ```bash
 zebrac --json --duration 3000 './myapp'
 jq '.results[0].wall_time.mean' zebrac-results.json
-jq '.results[0].major_faults.mean' zebrac-results.json
 ```
 
-```python
-import json
-data = json.load(open("zebrac-results.json"))
-print(data["results"][0]["minor_faults"]["mean"])
-```
+- The root has `schema_version`, `zebrac_version`, `config`, and `results`.
+- Each result has `command`, `argv`, `sample_count`, `failed_sample_count`, and the nine metrics in nanoseconds, bytes, and counts.
+- Each metric has `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, and `unit`.
+- `config` has `max_samples_requested`, which is `null` unless the requested maximum was above the cap of 10,000.
+- `compared_to_first` in each later result has the `change`, and the `low` and `high` end of its 95% range, for every metric. They are fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and the first result has only `null`.
+- JSON holds only UTF-8 text, so `--json` refuses a command with other bytes before anything runs.
 
-Each result has `sample_count`, `failed_sample_count`, `argv`, and the nine metrics above. Each metric object carries `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, `unit`. Root also has `schema_version`, `zebrac_version`, and `config` (duration, sample limits, warmup, `allow_failures`, `max_samples_cap`, and nullable `max_samples_requested`).
-
-`max_samples_requested` is always present: it is `null` unless the requested maximum was clamped. `command` and each `argv` entry are always strings. A JSON string cannot hold text that is not UTF-8, so `--json` refuses such a command before anything runs. The command still runs without `--json`.
-
-Every result also has `compared_to_first`. It is `null` for the first command. For a later one it holds, for each metric, the `change` against the first command and the `low` and `high` end of its 95% range, as fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and `low` and `high` are `null` with fewer than 6 samples.
-
-```bash
-jq '.results[1].compared_to_first.wall_time' zebrac-results.json
-```
-
-`--samples` together with `--json` adds every measured sample to the same file. Each result gets a `samples` object with one list per metric, and with `position` and `exit_code`. Entry `i` of every list belongs to round `i`, so the lists of two commands pair up by round. `position` is the place of the command in that round. Warmups are not included. The root gets `collection`, with the number of `rounds` and `stopped_by` (`duration` or `max_samples`).
+`--samples` adds every measured sample. Each result gets a `samples` object with one list per metric, and with `position` and `exit_code`. Entry `i` of every list belongs to round `i`, so the lists of two commands pair up by round. `position` is the place of the command in that round. The root gets `collection`, with the number of `rounds` and `stopped_by` (`duration` or `max_samples`).
 
 ```bash
 zebrac --json=r.json --samples ./app-old ./app-new
 jq '.results[0].samples.wall_time' r.json
 ```
 
-To compare tools on run time and peak memory together, [isocost](https://github.com/eneskemalergin/isocost) reads this JSON and draws speed and memory figures relative to a reference tool, with a Markdown report and a JSON summary.
+To compare tools on run time and peak memory together, [isocost](https://github.com/eneskemalergin/isocost) reads this JSON and draws speed and memory figures relative to a reference tool.
 
 ## Build
 
@@ -210,13 +183,15 @@ zig build
 ./zig-out/bin/zebrac --help
 ```
 
-Default `zig build` installs one stripped ReleaseFast binary to `zig-out/bin/zebrac` (native arch only). Debug: `zig build -Doptimize=Debug`. `zig build test` runs Debug tests; `zig build test-release` runs the same tests in ReleaseFast. Before a tag, run `zig build preflight` (fmt + both test modes). CI cross-builds all four Linux targets on every push; tag push also runs `zig build release` for tarballs (`zig-out/{arch}-linux-zebrac`).
+- `zig build` makes a stripped ReleaseFast binary for this machine. `-Doptimize=Debug` makes a Debug one.
+- `zig build test` and `zig build test-release` run the tests in Debug and ReleaseFast. `zig build ci` runs both and the format check.
+- `zig build release` makes the binaries for all four CPU types, as `zig-out/<arch>-linux-zebrac`.
 
 ## Releasing
 
-1. Bump `version` in `src/help.zig` and add a `CHANGELOG.md` section.
-2. Commit on `main`, then tag and push: `git tag v0.6.5 && git push origin v0.6.5`
-3. [release.yml](.github/workflows/release.yml) runs CI, builds all four Linux targets, packages `zebrac-<tag>-<arch>-linux.tar.gz` plus `SHA256SUMS`, and opens a GitHub Release with the matching CHANGELOG section as release notes.
+1. Set `version` in `src/help.zig` and add the section to `CHANGELOG.md`.
+2. Commit on `main`, tag the commit `vX.Y.Z`, and push the tag.
+3. [release.yml](.github/workflows/release.yml) runs CI, builds the four binaries, and opens a GitHub release with the archives, `SHA256SUMS`, and the changelog section.
 
 ## Compared to Hyperfine
 

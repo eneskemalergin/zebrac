@@ -7,6 +7,17 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+### Changed
+
+- **Denied counters**: the advice asks for `kernel.perf_event_paranoid` at 2 or lower, which is all zebrac needs, and names the current value. It asked for -1, which opens far more. When the value is low enough already, zebrac says that a container or security policy may be the cause.
+- **Counter check**: zebrac opens the counters once before the warmups, so a machine without them costs no runs.
+- **Large changes**: from 1000% on, the table rounds a change to whole percent, and from 10,000% on it uses the letters of the other columns, as in `+546K%`. It printed every digit, which made the whole table wider.
+- **Help and README**: both are shorter. They also say that the two cache counters use the CPU's generic events, which differ between CPUs, so compare them only on the same machine.
+
+### Fixed
+
+- **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such. It was reported as `Unexpected`, and other causes had misleading names such as `TooManyBreakpoints`.
+
 ## [0.6.5] - 2026-11-28
 
 0.6.5 tells you how far to trust a comparison: next to each change, the table shows a range that very likely holds the true one. It can also save every measured sample. What zebrac measures is the same as in 0.6.4, but some medians, upper quartiles, and outlier counts come out differently, because their calculation was corrected.
@@ -151,7 +162,7 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - With `-f` / `--allow-failures`, `wall_time` ends when the child exits; draining stderr for failure notes happens after timing and is not included in `wall_time`
 - Progress bar renders after each measured sample (not before spawn); terminal width is cached at bar init
 - Piped stdout automatically skips the progress bar during sampling (same as `--quiet` for stderr animation); results table still prints unless `-q`
-- CLI table row visibility uses comptime `measurementFieldMeta` (P3 #35); `major_faults` row still hidden when `max == 0`; JSON always emits all nine metrics
+- CLI table row visibility uses comptime `measurementFieldMeta`; `major_faults` row still hidden when `max == 0`; JSON always emits all nine metrics
 - `help.version`, README badge, and JSON `zebrac_version` aligned to `0.6.0`
 - `zig build` adds `ci`, `preflight`, `cross`, and `release` (see README)
 - `main.zig` refactors (sampling loop, table layout helpers, tests); behavior unchanged except table formatting notes above
@@ -172,20 +183,20 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 
 ### Fixed
 
-- Compare delta shows `0%` without a minus when means are equal (P1 #2); no compare CI on zero-diff; skips pooled half-width calc when `|diff%| < 1e-9`
-- Reject `--min-samples 0` before spawn (audit P3 #33); same rule as `--max-samples`
+- Compare delta shows `0%` without a minus when means are equal; no compare CI on zero-diff; skips pooled half-width calc when `|diff%| < 1e-9`
+- Reject `--min-samples 0` before spawn; same rule as `--max-samples`
 
 ### Changed
 
 - `help.version`, README badge, and JSON `zebrac_version` aligned to `0.5.6`
 - Help Comparison section documents σ vs delta `±`, zero-diff `0%`, and when `n/a` applies
-- Help and README document `major_faults` table hide vs JSON always emit (audit note F)
+- Help and README document `major_faults` table hide vs JSON always emit
 - README Output semantics: CLI vs JSON v1 parity; JSON has no compare deltas
 - README binary size (~290 KB ReleaseSmall x86_64) and CI instructions match `.github/workflows/ci.yml`
 
 ### Removed
 
-- SkipZigTest strace/manual placeholders from `src/main.zig` (use gitignored `tools/` for spawn smoke)
+- Skipped placeholder tests from `src/main.zig`
 
 ## [0.5.5] - 2026-06-24
 
