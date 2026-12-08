@@ -14,7 +14,8 @@ const test_roots = [_][]const u8{
     "src/progress.zig",
     "src/argv_parse.zig",
     "src/help.zig",
-    "src/round_change.zig",
+    "src/stats.zig",
+    "src/launch.zig",
 };
 
 const fmt_paths = [_][]const u8{ "build.zig", "src" };

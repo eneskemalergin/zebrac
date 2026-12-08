@@ -12,10 +12,13 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 - **Denied counters**: the advice asks for `kernel.perf_event_paranoid` at 2 or lower, which is all zebrac needs, and names the current value. It asked for -1, which opens far more. When the value is low enough already, zebrac says that a container or security policy may be the cause.
 - **Counter check**: zebrac opens the counters once before the warmups, so a machine without them costs no runs.
 - **Large changes**: from 1000% on, the table rounds a change to whole percent, and from 10,000% on it uses the letters of the other columns, as in `+546K%`. It printed every digit, which made the whole table wider.
+- **Start of a program**: zebrac prepares arguments, environment, and the search through `PATH` before the time starts, so less of its own work is part of `wall_time`. Times are lower by a fraction of a millisecond.
+- **Memory of small programs** (`peak_rss`): zebrac uses less than half the memory it did, and it no longer hides programs that need less than about 650 KB. They all showed zebrac's own memory.
 - **Help and README**: both are shorter. They also say that the two cache counters use the CPU's generic events, which differ between CPUs, so compare them only on the same machine.
 
 ### Fixed
 
+- **Program given by name**: a program measures the same by its name and by its full path. Before, the search through `PATH` was part of the measured time, and the same program could show a clear difference of several percent.
 - **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such. It was reported as `Unexpected`, and other causes had misleading names such as `TooManyBreakpoints`.
 
 ## [0.6.5] - 2026-11-28

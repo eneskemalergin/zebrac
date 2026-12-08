@@ -96,7 +96,7 @@ All runs share zebrac's standard input, warmups included. The first run that rea
 ## What it measures
 
 - `wall_time`: from just before zebrac starts the program until that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller.
-- `peak_rss`: the maximum resident memory that Linux `wait4` returns. It is the largest single process among the program and the children it waited for, not their sum. A program that needs less than about 1 MB shows the memory of its start instead.
+- `peak_rss`: the maximum resident memory that Linux `wait4` returns. It is the largest single process among the program and the children it waited for, not their sum. Linux counts memory in batches, so a program of only a few pages can show 0.
 - `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none.
 - `cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, and `branch_misses`: CPU counters for user-mode work, as `perf stat -e cycles:u` counts it. Time in the kernel is part of `wall_time` but not of `cpu_cycles`.
 

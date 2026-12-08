@@ -18,8 +18,14 @@ const fd_t = std.posix.fd_t;
 const progress = @import("progress.zig");
 const argv_parse = @import("argv_parse.zig");
 const help = @import("help.zig");
-const round_change = @import("round_change.zig");
-const Change = round_change.Change;
+const launch = @import("launch.zig");
+const stats = @import("stats.zig");
+const Change = stats.Change;
+const Measurement = stats.Measurement;
+
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (std.debug.runtime_safety) 1 << 18 else null,
+};
 
 const max_stderr_bytes = 1024 * 1024;
 const stream_io_buf_len: usize = 1024;
@@ -28,7 +34,7 @@ const stderr_pipe_read_scratch: usize = 4096;
 const max_stderr_drain_per_poll: usize = max_stderr_bytes + stderr_pipe_read_scratch;
 const default_json_output_path = "zebrac-results.json";
 const default_duration_ms: u64 = 5000;
-const default_min_samples: u64 = round_change.min_rounds_for_range;
+const default_min_samples: u64 = stats.min_rounds_for_range;
 const default_warmup: usize = 3;
 const perf_ioctl_skip_limit_min: u32 = 32;
 const perf_ioctl_skip_limit_max: u32 = 1024;
@@ -187,6 +193,7 @@ const perf_measurements = [_]PerfMeasurement{
 const Command = struct {
     raw_cmd: []const u8,
     argv: []const []const u8,
+    program: launch.Program = .{},
     measurements: Measurements,
     samples: []Sample = &.{},
     sample_count: usize = 0,
@@ -236,18 +243,6 @@ const Sample = struct {
     cache_misses: u64,
     branch_misses: u64,
     exit_code: u64 = 0,
-
-    fn lessThanContext(comptime field: []const u8) type {
-        return struct {
-            fn lessThan(
-                _: void,
-                lhs: Sample,
-                rhs: Sample,
-            ) bool {
-                return @field(lhs, field) < @field(rhs, field);
-            }
-        };
-    }
 };
 
 // --- Table layout and numbers ---
@@ -299,7 +294,7 @@ const TableLayout = struct {
             if (!meta.hide_when_all_commands_are_zero or show_major_faults) {
                 layout.name_w = @max(layout.name_w, row_indent + field.name.len);
                 layout.mean_w = @max(layout.mean_w, measureUnit(&unit_buf, m.mean, m.unit));
-                layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, m.shownSpread(), m.unit));
+                layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, shownSpread(m), m.unit));
                 layout.min_w = @max(layout.min_w, measureUnit(&unit_buf, @floatFromInt(m.min), m.unit));
                 layout.max_w = @max(layout.max_w, measureUnit(&unit_buf, @floatFromInt(m.max), m.unit));
                 layout.outlier_count_w = @max(layout.outlier_count_w, std.fmt.count("{d}", .{m.outlier_count}));
@@ -541,10 +536,12 @@ fn measurementFieldMeta(comptime field_name: []const u8) MeasurementFieldMeta {
     return .{ .unit = .count };
 }
 
+fn shownSpread(m: Measurement) f64 {
+    return if (m.sample_count < 2) std.math.nan(f64) else m.std_dev;
+}
+
 fn outlierShareText(buf: *[32]u8, m: Measurement) []const u8 {
-    if (m.sample_count == 0) return "(n/a)";
-    const percent = metricOutlierRatePercent(m.outlier_count, m.sample_count);
-    return std.fmt.bufPrint(buf, "({d:.0}%)", .{percent}) catch "(n/a)";
+    return std.fmt.bufPrint(buf, "({d:.0}%)", .{m.outlierPercent()}) catch "(n/a)";
 }
 
 // --- Resource usage ---
@@ -893,17 +890,23 @@ fn printResultsTable(
     }
 }
 
+fn summarizeSamples(samples: []const Sample, values: []u64) Command.Measurements {
+    var out: Command.Measurements = undefined;
+    inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+        for (samples, values[0..samples.len]) |sample, *value| value.* = @field(sample, field);
+        @field(out, field) = stats.summarize(values[0..samples.len], measurementFieldMeta(field).unit);
+    }
+    return out;
+}
+
 fn changesByRound(first: []const Sample, later: []const Sample, log_ratios: []f64) Command.Changes {
-    std.debug.assert(first.len == later.len and first.len == log_ratios.len);
     var changes: Command.Changes = .{};
+    if (first.len < 2) return changes;
     inline for (comptime std.meta.fieldNames(Command.Changes)) |field| {
         const complete = for (first, later, log_ratios) |a, b, *log_ratio| {
-            const before = @field(a, field);
-            const after = @field(b, field);
-            if (before == 0 or after == 0) break false;
-            log_ratio.* = @log(@as(f64, @floatFromInt(after)) / @as(f64, @floatFromInt(before)));
+            log_ratio.* = stats.logRatio(@field(a, field), @field(b, field)) orelse break false;
         } else true;
-        if (complete) @field(changes, field) = round_change.fromLogRatios(log_ratios);
+        if (complete) @field(changes, field) = stats.changeFromLogRatios(log_ratios);
     }
     return changes;
 }
@@ -919,6 +922,7 @@ fn appendCommandOperand(
     arena: std.mem.Allocator,
     commands: *std.ArrayList(Command),
     raw_cmd: []const u8,
+    search_path: []const u8,
 ) !void {
     var cmd_argv: std.ArrayList([]const u8) = .empty;
     argv_parse.parseCommandLine(arena, &cmd_argv, raw_cmd) catch |err| {
@@ -928,9 +932,11 @@ fn appendCommandOperand(
         });
         process.exit(1);
     };
+    const argv = try cmd_argv.toOwnedSlice(arena);
     try commands.append(arena, .{
         .raw_cmd = raw_cmd,
-        .argv = try cmd_argv.toOwnedSlice(arena),
+        .argv = argv,
+        .program = try .prepare(arena, argv, search_path),
         .measurements = undefined,
         .sample_count = 0,
         .failed_sample_count = 0,
@@ -939,24 +945,12 @@ fn appendCommandOperand(
 
 // --- Run notes ---
 
-const outlier_rate_threshold_percent: f64 = 10.0;
-const outlier_min_samples: u64 = 2;
 const outlier_note_min_metrics: u32 = 2;
-
-fn metricOutlierRatePercent(count: u64, sample_count: u64) f64 {
-    return @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(sample_count)) * 100;
-}
-
-fn metricExceedsOutlierRateThreshold(meas: Measurement) bool {
-    if (meas.sample_count == 0 or meas.outlier_count < outlier_min_samples) return false;
-    return metricOutlierRatePercent(meas.outlier_count, meas.sample_count) >=
-        outlier_rate_threshold_percent;
-}
 
 fn measurementsTriggerOutlierNote(m: Command.Measurements) bool {
     var count: u32 = 0;
     inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        if (metricExceedsOutlierRateThreshold(@field(m, field.name))) {
+        if (@field(m, field.name).hasManyOutliers()) {
             count += 1;
             if (count >= outlier_note_min_metrics) return true;
         }
@@ -986,6 +980,7 @@ const CommandBenchmarkConfig = struct {
     group_budget_ns: u64,
     allow_failures: bool,
     warmup: usize,
+    launcher: *launch.Launcher,
     child_exit_notifier: ?*ChildExitNotifier,
 };
 
@@ -1259,7 +1254,8 @@ fn finishSampleMeasurement(
 
 fn runMeasuredSample(
     io: Io,
-    argv: []const []const u8,
+    launcher: *launch.Launcher,
+    command: *const Command,
     stderr_capture: ?*StderrCaptureBuf,
     child_exit_notifier: ?*ChildExitNotifier,
     bar: ?*progress.ProgressBar,
@@ -1273,59 +1269,59 @@ fn runMeasuredSample(
     if (stderr_capture) |capture_buf| capture_buf.reset();
     if (child_exit_notifier) |notifier|
         notifier.prepare() catch return error.TargetWaitFailed;
-
-    const start: Io.Timestamp = .now(io, .awake);
-    var child = spawnMeasuredTarget(io, argv, stderr_capture != null) catch |err| {
-        if (bar) |b| b.clear() catch {};
-        std.debug.print("\nerror: Couldn't execute {s}: {t}\n", .{ argv[0], err });
+    const stderr_pipe = openStderrPipe(stderr_capture != null) catch |err| {
+        printCannotExecute(bar, command, err);
         return error.TargetStartFailed;
     };
 
-    const waited = if (stderr_capture) |capture_buf| captured: {
-        const result = waitChildAndDrainStderr(
-            io,
-            &child,
-            start,
-            capture_buf,
-            child_exit_notifier,
-        ) catch |err| {
-            if (bar) |b| b.clear() catch {};
-            std.debug.print("\nerror: Couldn't execute {s}: {t}\n", .{ argv[0], err });
-            return error.TargetWaitFailed;
-        };
-        break :captured result;
-    } else waitMeasuredChild(io, &child, start) catch |err| {
-        if (bar) |b| b.clear() catch {};
-        std.debug.print("\nerror: Couldn't execute {s}: {t}\n", .{ argv[0], err });
-        return error.TargetWaitFailed;
+    const start: Io.Timestamp = .now(io, .awake);
+    var child = startTarget(launcher, &command.program, stderr_pipe, true) catch |err| {
+        printCannotExecute(bar, command, err);
+        return error.TargetStartFailed;
     };
 
-    return .{
-        .measurement = finishSampleMeasurement(waited.duration, child.resource_usage_statistics, &perf_fds),
-        .term = waited.term,
+    const waited = if (stderr_capture) |capture_buf|
+        waitChildAndDrainStderr(io, &child, start, capture_buf, child_exit_notifier)
+    else
+        waitMeasuredChild(io, &child, start);
+    const target = waited catch |err| {
+        printCannotExecute(bar, command, err);
+        return error.TargetWaitFailed;
     };
+    if (launcher.failureOfEndedChild()) |err| {
+        printCannotExecute(bar, command, err);
+        return error.TargetStartFailed;
+    }
+
+    return .{
+        .measurement = finishSampleMeasurement(target.duration, child.resource_usage_statistics, &perf_fds),
+        .term = target.term,
+    };
+}
+
+fn printCannotExecute(bar: ?*progress.ProgressBar, command: *const Command, err: anyerror) void {
+    if (bar) |b| b.clear() catch {};
+    std.debug.print("\nerror: Couldn't execute {s}: {t}\n", .{ command.argv[0], err });
 }
 
 fn runWarmup(
     io: Io,
-    argv: []const []const u8,
+    launcher: *launch.Launcher,
+    command: *const Command,
     stderr_capture: ?*StderrCaptureBuf,
     child_exit_notifier: ?*ChildExitNotifier,
 ) !process.Child.Term {
     if (stderr_capture) |capture_buf| capture_buf.reset();
     if (child_exit_notifier) |notifier|
         notifier.prepare() catch return error.TargetWaitFailed;
-    var child = try spawnWarmupTarget(io, argv, stderr_capture != null);
-    if (stderr_capture == null) return (try waitChild(io, &child)).term;
-
-    const waited = try waitChildAndDrainStderr(
-        io,
-        &child,
-        .now(io, .awake),
-        stderr_capture.?,
-        child_exit_notifier,
-    );
-    return waited.term;
+    const stderr_pipe = try openStderrPipe(stderr_capture != null);
+    var child = try startTarget(launcher, &command.program, stderr_pipe, false);
+    const term = if (stderr_capture) |capture_buf|
+        (try waitChildAndDrainStderr(io, &child, .now(io, .awake), capture_buf, child_exit_notifier)).term
+    else
+        (try waitChild(io, &child)).term;
+    if (launcher.failureOfEndedChild()) |err| return err;
+    return term;
 }
 
 fn runOneWarmup(
@@ -1341,11 +1337,12 @@ fn runOneWarmup(
         null;
     const term = runWarmup(
         io,
-        command.argv,
+        config.launcher,
+        command,
         stderr_capture,
         config.child_exit_notifier,
     ) catch |err| {
-        std.debug.print("\nerror: Couldn't execute {s}: {t}\n", .{ command.argv[0], err });
+        printCannotExecute(null, command, err);
         printCollectionNotesOnStop(stderr_w, commands);
         return error.CliReported;
     };
@@ -1388,7 +1385,8 @@ fn collectOneMeasuredSample(
             null;
         const measured = runMeasuredSample(
             io,
-            command.argv,
+            config.launcher,
+            command,
             stderr_capture,
             config.child_exit_notifier,
             bar,
@@ -1675,11 +1673,19 @@ fn reportUnhandledCliError(err: anyerror) void {
     }
 }
 
-fn runMain(init: process.Init) !void {
-    const io = init.io;
-    const arena = init.arena.allocator();
+fn runMain(init: process.Init.Minimal) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: Io.Threaded = .init(std.heap.page_allocator, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
 
-    const args = try init.minimal.args.toSlice(arena);
+    const args = try init.args.toSlice(arena);
+    const search_path = init.environ.getPosix("PATH") orelse launch.default_search_path;
 
     var stdout_buffer: [stream_io_buf_len]u8 = undefined;
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
@@ -1706,7 +1712,7 @@ fn runMain(init: process.Init) !void {
     while (arg_i < args.len) : (arg_i += 1) {
         const arg = args[arg_i];
         if (!parse_flags or !std.mem.startsWith(u8, arg, "-")) {
-            try appendCommandOperand(arena, &commands, arg);
+            try appendCommandOperand(arena, &commands, arg, search_path);
             continue;
         }
         if (std.mem.eql(u8, arg, "--")) {
@@ -1848,8 +1854,8 @@ fn runMain(init: process.Init) !void {
     }
 
     const stderr_is_tty = Io.File.stderr().isTty(io) catch false;
-    const no_color_env = if (init.environ_map.get("NO_COLOR")) |_| true else false;
-    const clicolor_force_env = if (init.environ_map.get("CLICOLOR_FORCE")) |_| true else false;
+    const no_color_env = init.environ.getPosix("NO_COLOR") != null;
+    const clicolor_force_env = init.environ.getPosix("CLICOLOR_FORCE") != null;
 
     var child_exit_notifier: ?ChildExitNotifier = null;
     defer if (child_exit_notifier) |*notifier| notifier.deinit();
@@ -1921,7 +1927,15 @@ fn runMain(init: process.Init) !void {
         );
     }
 
+    const environment = try init.environ.createPosixBlock(arena, .{ .zig_progress_fd = -1 });
+    var launcher = launch.Launcher.init(environment.slice.ptr) catch |err| {
+        std.debug.print("error: cannot prepare to start programs: {t}\n", .{err});
+        process.exit(1);
+    };
+    defer launcher.deinit();
+
     const bench_config = CommandBenchmarkConfig{
+        .launcher = &launcher,
         .min_samples = min_samples,
         .max_samples = max_samples,
         .group_budget_ns = group_budget_ns,
@@ -1940,29 +1954,13 @@ fn runMain(init: process.Init) !void {
 
     writeAllowedFailureNotes(stderr_w, commands.items) catch {};
 
-    const sort_scratch = try arena.alloc(Sample, @intCast(max_samples));
-    for (commands.items) |*command| {
-        command.measurements = Measurement.summarizeAll(
-            command.samples[0..command.sample_count],
-            sort_scratch,
-        ) catch |err| {
-            std.debug.print("\nerror: stats for '{s}': {s}\n", .{
-                command.raw_cmd,
-                Measurement.errorMessage(err),
-            });
-            return error.CliReported;
-        };
-    }
-
-    if (commands.items.len > 1) {
-        const log_ratios = try arena.alloc(f64, commands.items[0].sample_count);
-        const first = commands.items[0].samples[0..commands.items[0].sample_count];
-        for (commands.items[1..]) |*command| {
-            command.changes = if (first.len < 2)
-                .{}
-            else
-                changesByRound(first, command.samples[0..command.sample_count], log_ratios);
-        }
+    const first = commands.items[0].samples[0..commands.items[0].sample_count];
+    const values = try arena.alloc(u64, first.len);
+    const log_ratios = try arena.alloc(f64, first.len);
+    for (commands.items, 0..) |*command, i| {
+        const samples = command.samples[0..first.len];
+        command.measurements = summarizeSamples(samples, values);
+        if (i > 0) command.changes = changesByRound(first, samples, log_ratios);
     }
 
     for (commands.items) |command| {
@@ -1991,7 +1989,7 @@ fn runMain(init: process.Init) !void {
         try run_notes.append(arena, try std.fmt.allocPrint(
             arena,
             "outlier rate >={d:.0}% on {d}+ metrics; check system load or raise --warmup",
-            .{ outlier_rate_threshold_percent, outlier_note_min_metrics },
+            .{ stats.high_outlier_percent, outlier_note_min_metrics },
         ));
     }
 
@@ -2048,7 +2046,7 @@ fn runMain(init: process.Init) !void {
     try stdout_w.flush();
 }
 
-pub fn main(init: process.Init) void {
+pub fn main(init: process.Init.Minimal) void {
     runMain(init) catch |err| {
         if (err != error.CliReported) reportUnhandledCliError(err);
         process.exit(1);
@@ -2271,32 +2269,33 @@ fn closeChildPipes(child: *process.Child) void {
     child.id = null;
 }
 
-fn spawnMeasuredTarget(
-    io: Io,
-    argv: []const []const u8,
-    pipe_stderr: bool,
-) process.SpawnError!process.Child {
-    return process.spawn(io, .{
-        .argv = argv,
-        .stdin = .inherit,
-        .stdout = .ignore,
-        .stderr = if (pipe_stderr) .pipe else .ignore,
-        .request_resource_usage_statistics = true,
-    });
+fn openStderrPipe(wanted: bool) error{SystemResources}!?[2]fd_t {
+    if (!wanted) return null;
+    var pipe: [2]fd_t = undefined;
+    if (std.os.linux.errno(std.os.linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SystemResources;
+    return pipe;
 }
 
-fn spawnWarmupTarget(
-    io: Io,
-    argv: []const []const u8,
-    pipe_stderr: bool,
-) process.SpawnError!process.Child {
-    return process.spawn(io, .{
-        .argv = argv,
-        .stdin = .inherit,
-        .stdout = .ignore,
-        .stderr = if (pipe_stderr) .pipe else .ignore,
-        .request_resource_usage_statistics = false,
-    });
+fn startTarget(
+    launcher: *launch.Launcher,
+    program: *const launch.Program,
+    stderr_pipe: ?[2]fd_t,
+    request_resource_usage: bool,
+) launch.StartError!process.Child {
+    errdefer if (stderr_pipe) |pipe| {
+        _ = std.os.linux.close(pipe[0]);
+    };
+    defer if (stderr_pipe) |pipe| {
+        _ = std.os.linux.close(pipe[1]);
+    };
+    return .{
+        .id = try launcher.start(program, if (stderr_pipe) |pipe| pipe[1] else null),
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = if (stderr_pipe) |pipe| .{ .handle = pipe[0], .flags = .{ .nonblocking = false } } else null,
+        .request_resource_usage_statistics = request_resource_usage,
+    };
 }
 
 fn waitMeasuredChild(
@@ -2893,114 +2892,6 @@ fn readPerfFd(fd: fd_t) PerfFdReadError!PerfCounterRead {
     return result;
 }
 
-// --- Statistics ---
-
-const Measurement = struct {
-    q1: u64,
-    median: u64,
-    q3: u64,
-    min: u64,
-    max: u64,
-    mean: f64,
-    std_dev: f64,
-    outlier_count: u64,
-    sample_count: u64,
-    unit: Unit,
-
-    const Unit = enum {
-        nanoseconds,
-        bytes,
-        count,
-    };
-
-    fn shownSpread(self: Measurement) f64 {
-        return if (self.sample_count < 2) std.math.nan(f64) else self.std_dev;
-    }
-
-    const StatsError = error{
-        NoSamples,
-        ScratchTooSmall,
-    };
-
-    fn errorMessage(err: StatsError) []const u8 {
-        return switch (err) {
-            error.NoSamples => "no samples to summarize",
-            error.ScratchTooSmall => "sort scratch buffer is shorter than the sample list",
-        };
-    }
-
-    fn summarizeAll(samples: []const Sample, sort_scratch: []Sample) StatsError!Command.Measurements {
-        if (samples.len == 0) return error.NoSamples;
-        if (sort_scratch.len < samples.len) return error.ScratchTooSmall;
-        const work = sort_scratch[0..samples.len];
-        var out: Command.Measurements = undefined;
-        inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-            const meta = measurementFieldMeta(field.name);
-            @field(out, field.name) = try summarizeField(samples, work, field.name, meta.unit);
-        }
-        return out;
-    }
-
-    fn summarizeField(
-        samples: []const Sample,
-        work: []Sample,
-        comptime field: []const u8,
-        unit: Unit,
-    ) StatsError!Measurement {
-        if (samples.len == 0) return error.NoSamples;
-        if (work.len < samples.len) return error.ScratchTooSmall;
-        const work_slice = work[0..samples.len];
-        @memcpy(work_slice, samples);
-        std.mem.sort(Sample, work_slice, {}, Sample.lessThanContext(field).lessThan);
-        var total: f64 = 0;
-        var min: u64 = std.math.maxInt(u64);
-        var max: u64 = 0;
-        for (work_slice) |s| {
-            const v = @field(s, field);
-            total += @floatFromInt(v);
-            if (v < min) min = v;
-            if (v > max) max = v;
-        }
-        const mean = total / @as(f64, @floatFromInt(work_slice.len));
-        var std_dev: f64 = 0;
-        for (work_slice) |s| {
-            const v = @field(s, field);
-            const delta: f64 = @as(f64, @floatFromInt(v)) - mean;
-            std_dev += delta * delta;
-        }
-        if (work_slice.len > 1) {
-            std_dev /= @floatFromInt(work_slice.len - 1);
-            std_dev = @sqrt(std_dev);
-        }
-
-        const last = work_slice.len - 1;
-        const q1 = @field(work_slice[work_slice.len / 4], field);
-        const q3 = @field(work_slice[last - work_slice.len / 4], field);
-        const middle_low = @field(work_slice[last / 2], field);
-        const middle_high = @field(work_slice[work_slice.len / 2], field);
-        var outlier_count: u64 = 0;
-        const iqr: f64 = @floatFromInt(q3 - q1);
-        const low_fence = @as(f64, @floatFromInt(q1)) - 1.5 * iqr;
-        const high_fence = @as(f64, @floatFromInt(q3)) + 1.5 * iqr;
-        for (work_slice) |s| {
-            const v: f64 = @floatFromInt(@field(s, field));
-            if (v < low_fence or v > high_fence) outlier_count += 1;
-        }
-        return .{
-            .q1 = q1,
-            .median = middle_low + (middle_high - middle_low) / 2,
-            .q3 = q3,
-            .mean = mean,
-            .min = min,
-            .max = max,
-            .std_dev = std_dev,
-            .outlier_count = outlier_count,
-            .sample_count = work_slice.len,
-            .unit = unit,
-        };
-    }
-};
-
 // --- Table rows ---
 
 fn printMeasurement(
@@ -3024,7 +2915,7 @@ fn printMeasurement(
     try writeUnitAligned(terminal, w, &vis, .right, layout.meanSepVis(), m.mean, m.unit, .bright_green, color_enabled, &unit_buf);
     try w.writeAll(sep_mean);
     vis = layout.meanSepVis() + visibleLen(sep_mean);
-    try writeUnitAligned(terminal, w, &vis, .left, 0, m.shownSpread(), m.unit, .green, color_enabled, &unit_buf);
+    try writeUnitAligned(terminal, w, &vis, .left, 0, shownSpread(m), m.unit, .green, color_enabled, &unit_buf);
     try TableLayout.padVis(w, &vis, layout.stdColEndVis());
 
     try TableLayout.gap(w, &vis);
@@ -3038,7 +2929,7 @@ fn printMeasurement(
     const share = outlierShareText(&outlier_buf, m);
     const count_w: usize = @intCast(std.fmt.count("{d}", .{m.outlier_count}));
     try TableLayout.padVis(w, &vis, layout.outlierCountEndVis() - count_w);
-    try terminal.setColor(if (metricExceedsOutlierRateThreshold(m)) .yellow else .dim);
+    try terminal.setColor(if (m.hasManyOutliers()) .yellow else .dim);
     try w.print("{d}", .{m.outlier_count});
     vis += count_w;
     try TableLayout.padVis(w, &vis, layout.outlierEndVis() - share.len);
@@ -3161,13 +3052,6 @@ fn withPipe(comptime op: *const fn (fd_t) anyerror!void) !void {
         _ = std.os.linux.close(pipefd[1]);
     }
     try op(pipefd[0]);
-}
-
-fn summarizeWallTime(values: []const u64) !Measurement {
-    var samples: [32]Sample = undefined;
-    for (values, 0..) |v, i| samples[i] = sampleWith("wall_time", v);
-    var scratch: [32]Sample = undefined;
-    return try Measurement.summarizeField(samples[0..values.len], scratch[0..values.len], "wall_time", .nanoseconds);
 }
 
 fn stripAnsiForTest(input: []const u8, out: *[256]u8) []const u8 {
@@ -3414,35 +3298,6 @@ fn tableAlignmentInvariantsTest(mode: Io.Terminal.Mode, case: TableAlignmentCase
             try scanTableInvariants(w.buffered(), layout, true);
         },
     }
-}
-
-fn checkSummarizeFieldInvariants(n: u8, samples: []const Sample, scratch: []Sample) !void {
-    const m = try Measurement.summarizeField(samples[0..n], scratch[0..n], "wall_time", .nanoseconds);
-    try std.testing.expectEqual(n, m.sample_count);
-    try std.testing.expect(m.min <= m.max);
-    try std.testing.expect(m.outlier_count <= n);
-    try std.testing.expect(m.q1 <= m.median or n == 1);
-    try std.testing.expect(m.median <= m.q3 or n == 1);
-    for (samples[0..n]) |s| {
-        try std.testing.expect(s.wall_time >= m.min);
-        try std.testing.expect(s.wall_time <= m.max);
-    }
-
-    try std.testing.expectError(error.NoSamples, Measurement.summarizeField(samples[0..0], scratch[0..0], "wall_time", .nanoseconds));
-    if (n > 0) {
-        try std.testing.expectError(error.ScratchTooSmall, Measurement.summarizeField(samples[0..n], scratch[0 .. n - 1], "wall_time", .nanoseconds));
-    }
-}
-
-fn fuzzSummarizeField(_: void, smith: *std.testing.Smith) !void {
-    @disableInstrumentation();
-    const n = smith.valueRangeAtMost(u8, 1, 32);
-    var samples: [32]Sample = undefined;
-    for (0..n) |i| {
-        samples[i] = sampleWith("wall_time", smith.valueRangeAtMost(u64, 0, std.math.maxInt(u32)));
-    }
-    var scratch: [32]Sample = undefined;
-    try checkSummarizeFieldInvariants(n, &samples, &scratch);
 }
 
 test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
@@ -3815,29 +3670,27 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
     meas.outlier_count = 2;
     meas.sample_count = 10;
     try std.testing.expectEqualStrings("(20%)", outlierShareText(&buf, meas));
-    meas.sample_count = 0;
-    try std.testing.expectEqualStrings("(n/a)", outlierShareText(&buf, meas));
     meas.sample_count = 5;
     meas.outlier_count = 1;
-    try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
+    try std.testing.expect(!meas.hasManyOutliers());
     meas.sample_count = 21;
     meas.outlier_count = 2;
-    try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
+    try std.testing.expect(!meas.hasManyOutliers());
     meas.sample_count = 20;
-    try std.testing.expect(metricExceedsOutlierRateThreshold(meas));
+    try std.testing.expect(meas.hasManyOutliers());
     const all_high = measurementsFill(meas);
     try std.testing.expect(measurementsTriggerOutlierNote(all_high));
 
     meas.outlier_count = 0;
-    try std.testing.expect(!metricExceedsOutlierRateThreshold(meas));
+    try std.testing.expect(!meas.hasManyOutliers());
 
     const single_at_threshold = commandWithOnlyWallOutlierPct(20, 2);
-    try std.testing.expect(metricExceedsOutlierRateThreshold(single_at_threshold.measurements.wall_time));
+    try std.testing.expect(single_at_threshold.measurements.wall_time.hasManyOutliers());
     try std.testing.expect(!measurementsTriggerOutlierNote(single_at_threshold.measurements));
     try std.testing.expect(!anyCommandTriggersOutlierNote(&.{single_at_threshold}));
 
     const single_high_rate = commandWithOnlyWallOutlierPct(10, 2);
-    try std.testing.expect(metricExceedsOutlierRateThreshold(single_high_rate.measurements.wall_time));
+    try std.testing.expect(single_high_rate.measurements.wall_time.hasManyOutliers());
     try std.testing.expect(!measurementsTriggerOutlierNote(single_high_rate.measurements));
 
     var wall = testMeasurement(.nanoseconds);
@@ -3862,12 +3715,6 @@ test "[unit] - [outlier note]: requires the configured rate and metric count" {
             .failed_sample_count = 0,
         },
     }));
-
-    var zero_n = testMeasurement(.count);
-    zero_n.sample_count = 0;
-    zero_n.outlier_count = 99;
-    try std.testing.expect(!metricExceedsOutlierRateThreshold(zero_n));
-    try std.testing.expect(!measurementsTriggerOutlierNote(measurementsFill(zero_n)));
 }
 
 test "[unit] - [one-sample note]: applies only when every command has one sample" {
@@ -4361,12 +4208,53 @@ test "[failure] - [perf group open]: closes earlier file descriptors after a lat
     );
 }
 
+const TargetForTest = struct {
+    arena: std.heap.ArenaAllocator,
+    launcher: launch.Launcher,
+
+    fn init() !TargetForTest {
+        const environment: [:null]const ?[*:0]const u8 = &.{"PATH=/usr/bin:/bin"};
+        return .{ .arena = .init(std.testing.allocator), .launcher = try .init(environment.ptr) };
+    }
+
+    fn deinit(self: *TargetForTest) void {
+        self.launcher.deinit();
+        self.arena.deinit();
+    }
+
+    fn command(self: *TargetForTest, argv: []const []const u8) !Command {
+        return .{
+            .raw_cmd = argv[0],
+            .argv = argv,
+            .program = try .prepare(self.arena.allocator(), argv, "/usr/bin:/bin"),
+            .measurements = undefined,
+            .sample_count = 0,
+            .failed_sample_count = 0,
+        };
+    }
+
+    fn start(self: *TargetForTest, argv: []const []const u8, pipe_stderr: bool) !process.Child {
+        const program: launch.Program = try .prepare(self.arena.allocator(), argv, "/usr/bin:/bin");
+        return startTarget(&self.launcher, &program, try openStderrPipe(pipe_stderr), false);
+    }
+};
+
 test "[integration] - [target start]: returns an error for a missing executable" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const argv = [_][]const u8{"/zebrac-test-target-does-not-exist"};
-    try std.testing.expectError(error.FileNotFound, spawnMeasuredTarget(io, &argv, false));
+    var target = try TargetForTest.init();
+    defer target.deinit();
+    const missing = try target.command(&.{"/zebrac-test-target-does-not-exist"});
+    const present = try target.command(&.{"/bin/true"});
+    try std.testing.expectError(error.FileNotFound, runWarmup(io, &target.launcher, &missing, null, null));
+    try std.testing.expectEqual(process.Child.Term{ .exited = 0 }, try runWarmup(io, &target.launcher, &present, null, null));
+
+    var notifier = try ChildExitNotifier.init();
+    defer notifier.deinit();
+    var storage: [8]u8 = undefined;
+    var capture: StderrCaptureBuf = .{ .storage = &storage };
+    try std.testing.expectError(error.FileNotFound, runWarmup(io, &target.launcher, &missing, &capture, &notifier));
 }
 
 test "[failure] - [warmup wait]: kills the child when waiting fails" {
@@ -4374,7 +4262,9 @@ test "[failure] - [warmup wait]: kills the child when waiting fails" {
     defer threaded.deinit();
     const io = threaded.io();
     const argv = [_][]const u8{ "/bin/sleep", "30" };
-    var child = try spawnMeasuredTarget(io, &argv, false);
+    var target = try TargetForTest.init();
+    defer target.deinit();
+    var child = try target.start(&argv, false);
     defer child.kill(io);
     const child_pid: std.posix.pid_t = @intCast(child.id.?);
 
@@ -4404,7 +4294,9 @@ test "[integration] - [allowed failure wait]: drains bounded stderr without spin
     defer notifier.deinit();
     try notifier.prepare();
     const argv = [_][]const u8{ "/bin/sh", "-c", "printf 12345678901234567890 >&2; exit 7" };
-    var child = try spawnWarmupTarget(io, &argv, true);
+    var target = try TargetForTest.init();
+    defer target.deinit();
+    var child = try target.start(&argv, true);
     var storage: [8]u8 = undefined;
     var capture: StderrCaptureBuf = .{ .storage = &storage };
 
@@ -4438,7 +4330,9 @@ test "[integration] - [allowed failure wait]: no-pidfd fallback stops at the dir
     defer notifier.deinit();
     try notifier.prepare();
     const argv = [_][]const u8{ "/bin/sh", "-c", "sleep 30 & echo $! >&2; exit 9" };
-    var child = try spawnWarmupTarget(io, &argv, true);
+    var target = try TargetForTest.init();
+    defer target.deinit();
+    var child = try target.start(&argv, true);
     var storage: [32]u8 = undefined;
     var capture: StderrCaptureBuf = .{ .storage = &storage };
 
@@ -4476,7 +4370,9 @@ test "[integration] - [allowed failure wait]: reports a target crash" {
     defer threaded.deinit();
     const io = threaded.io();
     const argv = [_][]const u8{ "/bin/sh", "-c", "kill -SEGV $$" };
-    var child = try spawnWarmupTarget(io, &argv, true);
+    var target = try TargetForTest.init();
+    defer target.deinit();
+    var child = try target.start(&argv, true);
     var storage: [16]u8 = undefined;
     var capture: StderrCaptureBuf = .{ .storage = &storage };
 
@@ -4555,67 +4451,13 @@ test "[failure] - [allowed failure notes]: a stopping error prints retained note
     try std.testing.expect(std.mem.indexOf(u8, text, "current stderr") != null);
 }
 
-test "[unit] - [metric summary]: calculates values without changing samples" {
-    const samples_empty: []const Sample = &.{};
-    var scratch_one: [1]Sample = undefined;
-    try std.testing.expectError(error.NoSamples, Measurement.summarizeAll(samples_empty, &scratch_one));
-    const one = [_]Sample{sampleWith("wall_time", 1)};
-    var tiny: [0]Sample = undefined;
-    try std.testing.expectError(error.ScratchTooSmall, Measurement.summarizeAll(&one, &tiny));
-    try std.testing.expectError(error.ScratchTooSmall, Measurement.summarizeField(&one, &tiny, "wall_time", .nanoseconds));
-
-    {
-        var samples = [_]Sample{
-            sampleWith("wall_time", 30),
-            sampleWith("wall_time", 10),
-            sampleWith("wall_time", 20),
-            sampleWith("wall_time", 40),
-        };
-        var scratch: [4]Sample = undefined;
-        const m = try Measurement.summarizeField(&samples, &scratch, "wall_time", .nanoseconds);
-        try std.testing.expectEqual(@as(u64, 10), m.min);
-        try std.testing.expectEqual(@as(u64, 40), m.max);
-        try std.testing.expectEqual(@as(u64, 25), m.median);
-        try std.testing.expectApproxEqAbs(@as(f64, 25), m.mean, 0.001);
-        try std.testing.expectEqual(@as(u64, 30), samples[0].wall_time);
-    }
-
-    const stat_cases = [_]struct {
-        values: []const u64,
-        q1: u64,
-        median: u64,
-        q3: u64,
-        outliers: u64,
-        std_dev_zero: bool,
-    }{
-        .{ .values = &.{42}, .q1 = 42, .median = 42, .q3 = 42, .outliers = 0, .std_dev_zero = true },
-        .{ .values = &.{ 200, 100 }, .q1 = 100, .median = 150, .q3 = 200, .outliers = 0, .std_dev_zero = false },
-        .{ .values = &.{ 300, 100, 200 }, .q1 = 100, .median = 200, .q3 = 300, .outliers = 0, .std_dev_zero = false },
-        .{ .values = &.{ 400, 100, 300, 200 }, .q1 = 200, .median = 250, .q3 = 300, .outliers = 0, .std_dev_zero = false },
-        .{ .values = &.{ 100, 100, 100 }, .q1 = 100, .median = 100, .q3 = 100, .outliers = 0, .std_dev_zero = true },
-        .{ .values = &.{ 12, 1, 100, 6, 3, 9, 4, 11, 2, 8, 5, 10, 7 }, .q1 = 4, .median = 7, .q3 = 10, .outliers = 1, .std_dev_zero = false },
-        .{ .values = &.{ 1, 100, 1, 1, 1 }, .q1 = 1, .median = 1, .q3 = 1, .outliers = 1, .std_dev_zero = false },
-        .{ .values = &.{ 1, 90, 100, 100, 101, 102 }, .q1 = 90, .median = 100, .q3 = 101, .outliers = 1, .std_dev_zero = false },
-        .{ .values = &.{ 4, 1 }, .q1 = 1, .median = 2, .q3 = 4, .outliers = 0, .std_dev_zero = false },
-        .{ .values = &.{ std.math.maxInt(u64), std.math.maxInt(u64) - 3 }, .q1 = std.math.maxInt(u64) - 3, .median = std.math.maxInt(u64) - 2, .q3 = std.math.maxInt(u64), .outliers = 0, .std_dev_zero = false },
-    };
-    for (stat_cases) |c| {
-        const m = try summarizeWallTime(c.values);
-        try std.testing.expectEqual(c.q1, m.q1);
-        try std.testing.expectEqual(c.median, m.median);
-        try std.testing.expectEqual(c.q3, m.q3);
-        try std.testing.expectEqual(c.outliers, m.outlier_count);
-        if (c.std_dev_zero) try std.testing.expectApproxEqAbs(@as(f64, 0), m.std_dev, 0.001);
-    }
-}
-
 test "[unit] - [command summary]: covers every measurement field" {
     const samples = [_]Sample{
         .{ .wall_time = 100, .peak_rss = 1000, .minor_faults = 10, .major_faults = 0, .cpu_cycles = 50, .instructions = 40, .cache_references = 30, .cache_misses = 20, .branch_misses = 5 },
         .{ .wall_time = 200, .peak_rss = 2000, .minor_faults = 30, .major_faults = 2, .cpu_cycles = 60, .instructions = 50, .cache_references = 35, .cache_misses = 25, .branch_misses = 6 },
     };
-    var scratch: [2]Sample = undefined;
-    const m = try Measurement.summarizeAll(&samples, &scratch);
+    var values: [2]u64 = undefined;
+    const m = summarizeSamples(&samples, &values);
 
     try std.testing.expectEqual(@as(u64, 20), m.minor_faults.median);
     try std.testing.expectEqual(@as(u64, 2), m.major_faults.max);
@@ -5103,10 +4945,6 @@ test "[unit] - [number formatting]: scales units and preserves table alignment" 
     try std.testing.expectEqual(@as(usize, 3), measureScaledValueVis(&buf, std.math.nan(f64)));
     try std.testing.expectEqual(@as(usize, 3), measureUnit(&buf, std.math.inf(f64), .bytes));
     try std.testing.expectEqual(@as(usize, 3), measureUnit(&buf, std.math.nan(f64), .nanoseconds));
-}
-
-test "[fuzz] - [metric summary]: keeps bounds and counts valid" {
-    try std.testing.fuzz({}, fuzzSummarizeField, .{});
 }
 
 fn reportMeasurementForTest(
@@ -5622,7 +5460,7 @@ fn randomChangeForTest(random: std.Random, count: u64) ?Change {
     for (&logs) |*log| log.* = (random.float(f64) - 0.5) * spread;
     std.mem.sort(f64, &logs, {}, std.sort.asc(f64));
     const range: Change.Range = .{ .low = std.math.expm1(logs[0]), .high = std.math.expm1(logs[2]) };
-    return .{ .center = std.math.expm1(logs[1]), .range = if (count < round_change.min_rounds_for_range) null else range };
+    return .{ .center = std.math.expm1(logs[1]), .range = if (count < stats.min_rounds_for_range) null else range };
 }
 
 test "[property] - [report output]: keeps every column aligned and tight for random results" {
