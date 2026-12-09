@@ -7,19 +7,27 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-08
+
+0.6.6 puts less of zebrac into what it measures: programs start faster, small programs show their own memory, and a program measures the same by its name and by its full path. It also says why a CPU counter cannot be used. Instructions, faults, and the JSON format are the same as in 0.6.5.
+
+Two changes need action:
+
+- **Compare the times of very short programs only between files of the same zebrac version.** Every time is lower by a fraction of a millisecond, which matters for programs of a few milliseconds or less. The same holds for memory below 1 MB.
+- **Update any script that reads large percentages from the table.** From 1000% on, a change has no decimal, and from 10,000% on it ends in a letter, as in `+546K%`.
+
 ### Changed
 
-- **Denied counters**: the advice asks for `kernel.perf_event_paranoid` at 2 or lower, which is all zebrac needs, and names the current value. It asked for -1, which opens far more. When the value is low enough already, zebrac says that a container or security policy may be the cause.
+- **Start of a program** (`wall_time`): zebrac prepares the arguments, the environment, and the search through `PATH` before the time starts.
+- **Memory of small programs** (`peak_rss`): zebrac needs less than half the memory it did. Before, every program below about 650 KB showed zebrac's memory instead of its own.
+- **Denied counters**: the advice asks for `kernel.perf_event_paranoid` at 2 or lower and names the current value. The earlier advice was -1, which opens far more than zebrac needs, so you can set it back to 2. When the value is low enough already, zebrac names a container or a security policy as the possible cause.
 - **Counter check**: zebrac opens the counters once before the warmups, so a machine without them costs no runs.
-- **Large changes**: from 1000% on, the table rounds a change to whole percent, and from 10,000% on it uses the letters of the other columns, as in `+546K%`. It printed every digit, which made the whole table wider.
-- **Start of a program**: zebrac prepares arguments, environment, and the search through `PATH` before the time starts, so less of its own work is part of `wall_time`. Times are lower by a fraction of a millisecond.
-- **Memory of small programs** (`peak_rss`): zebrac uses less than half the memory it did, and it no longer hides programs that need less than about 650 KB. They all showed zebrac's own memory.
-- **Help and README**: both are shorter. They also say that the two cache counters use the CPU's generic events, which differ between CPUs, so compare them only on the same machine.
+- **Help and README**: both are shorter. They also say that the two cache counters can count a different cache on another CPU, so compare them only on the same machine.
 
 ### Fixed
 
-- **Program given by name**: a program measures the same by its name and by its full path. Before, the search through `PATH` was part of the measured time, and the same program could show a clear difference of several percent.
-- **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such. It was reported as `Unexpected`, and other causes had misleading names such as `TooManyBreakpoints`.
+- **Program given by name**: the search through `PATH` was part of the measured time. The same program, once by name and once by full path, could show a clear difference of several percent.
+- **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such. Before, the message was only `Unexpected`, and other causes had misleading names such as `TooManyBreakpoints`.
 
 ## [0.6.5] - 2026-11-28
 
@@ -350,6 +358,7 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - **MIT license**
 - `--help` flag with grouped Sampling and Output sections
 
+[0.6.6]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.6
 [0.6.5]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.5
 [0.6.4]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.4
 [0.6.3]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.3
