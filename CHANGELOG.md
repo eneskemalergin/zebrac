@@ -7,6 +7,11 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+### Added
+
+- **CPU time** (`--json`): `cpu_time` is a metric like the others, with its summary, its samples, and its comparison. It counts all cores together, so it shows whether a program does less work or only spreads it.
+- **Counter ratios** (`--json`): each result has `ratios`, with `instructions_per_cycle` and `cache_misses_per_reference`.
+
 ## [0.6.6] - 2026-12-08
 
 0.6.6 puts less of zebrac into what it measures: programs start faster, small programs show their own memory, and a program measures the same by its name and by its full path. It also says why a CPU counter cannot be used. Instructions, faults, and the JSON format are the same as in 0.6.5.

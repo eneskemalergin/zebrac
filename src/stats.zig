@@ -79,6 +79,10 @@ pub fn summarize(values: []u64, unit: Measurement.Unit) Measurement {
     };
 }
 
+pub fn ratioOfTotals(above: Measurement, below: Measurement) ?f64 {
+    return if (below.mean > 0) above.mean / below.mean else null;
+}
+
 // --- Change by round ---
 
 pub const Change = struct {
@@ -205,6 +209,16 @@ test "[unit] - [metric summary]: matches hand-checked values" {
         try std.testing.expectEqual(c.outliers, m.outlier_count);
         try std.testing.expectEqual(c.values.len, m.sample_count);
     }
+}
+
+test "[edge] - [ratio of totals]: weighs every sample by its size and needs a denominator" {
+    var above = [_]u64{ 4000, 100 };
+    var below = [_]u64{ 1000, 200 };
+    var none = [_]u64{ 0, 0 };
+    const cycles = summarize(&below, .count);
+    try std.testing.expectEqual(@as(?f64, 4100.0 / 1200.0), ratioOfTotals(summarize(&above, .count), cycles));
+    try std.testing.expectEqual(@as(?f64, 0), ratioOfTotals(summarize(&none, .count), cycles));
+    try std.testing.expectEqual(@as(?f64, null), ratioOfTotals(cycles, summarize(&none, .count)));
 }
 
 test "[fuzz] - [metric summary]: keeps bounds and counts valid" {

@@ -96,6 +96,7 @@ All runs share zebrac's standard input, warmups included. The first run that rea
 ## What it measures
 
 - `wall_time`: from just before zebrac starts the program until that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller.
+- `cpu_time`, in the JSON only: the time on all CPU cores together, in the program and in the kernel, including children the program waited for. More than `wall_time` means that several cores worked at once.
 - `peak_rss`: the maximum resident memory that Linux `wait4` returns. It is the largest single process among the program and the children it waited for, not their sum. Linux counts memory in batches, so a program of only a few pages can show 0.
 - `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none.
 - `cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, and `branch_misses`: CPU counters for user-mode work, as `perf stat -e cycles:u` counts it. Time in the kernel is part of `wall_time` but not of `cpu_cycles`.
@@ -157,9 +158,10 @@ jq '.results[0].wall_time.mean' zebrac-results.json
 ```
 
 - The root has `schema_version`, `zebrac_version`, `config`, and `results`.
-- Each result has `command`, `argv`, `sample_count`, `failed_sample_count`, and the nine metrics in nanoseconds, bytes, and counts.
+- Each result has `command`, `argv`, `sample_count`, `failed_sample_count`, and the metrics in nanoseconds, bytes, and counts.
 - Each metric has `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, and `unit`.
 - `config` has `max_samples_requested`, which is `null` unless the requested maximum was above the cap of 10,000.
+- `ratios` in each result has `instructions_per_cycle` and `cache_misses_per_reference`. They divide the totals of all samples, and are `null` when there is nothing to divide by.
 - `compared_to_first` in each later result has the `change`, and the `low` and `high` end of its 95% range, for every metric. They are fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and the first result has only `null`.
 - JSON holds only UTF-8 text, so `--json` refuses a command with other bytes before anything runs.
 

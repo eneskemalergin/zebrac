@@ -209,6 +209,7 @@ const Command = struct {
 
     const Changes = struct {
         wall_time: ?Change = null,
+        cpu_time: ?Change = null,
         peak_rss: ?Change = null,
         minor_faults: ?Change = null,
         major_faults: ?Change = null,
@@ -221,6 +222,7 @@ const Command = struct {
 
     const Measurements = struct {
         wall_time: Measurement,
+        cpu_time: Measurement,
         peak_rss: Measurement,
         minor_faults: Measurement,
         major_faults: Measurement,
@@ -234,6 +236,7 @@ const Command = struct {
 
 const Sample = struct {
     wall_time: u64,
+    cpu_time: u64 = 0,
     peak_rss: u64,
     minor_faults: u64,
     major_faults: u64,
@@ -291,7 +294,7 @@ const TableLayout = struct {
         inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
             const m = @field(measurements, field.name);
             const meta = measurementFieldMeta(field.name);
-            if (!meta.hide_when_all_commands_are_zero or show_major_faults) {
+            if (meta.hasRow(show_major_faults)) {
                 layout.name_w = @max(layout.name_w, row_indent + field.name.len);
                 layout.mean_w = @max(layout.mean_w, measureUnit(&unit_buf, m.mean, m.unit));
                 layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, shownSpread(m), m.unit));
@@ -523,7 +526,15 @@ fn measureUnit(buf: *[32]u8, x: f64, unit: Measurement.Unit) usize {
 
 const MeasurementFieldMeta = struct {
     unit: Measurement.Unit,
-    hide_when_all_commands_are_zero: bool = false,
+    row: enum { always, unless_all_zero, never } = .always,
+
+    fn hasRow(self: MeasurementFieldMeta, show_major_faults: bool) bool {
+        return switch (self.row) {
+            .always => true,
+            .unless_all_zero => show_major_faults,
+            .never => false,
+        };
+    }
 };
 
 fn measurementFieldMeta(comptime field_name: []const u8) MeasurementFieldMeta {
@@ -532,7 +543,9 @@ fn measurementFieldMeta(comptime field_name: []const u8) MeasurementFieldMeta {
     if (comptime std.mem.eql(u8, field_name, "peak_rss"))
         return .{ .unit = .bytes };
     if (comptime std.mem.eql(u8, field_name, "major_faults"))
-        return .{ .unit = .count, .hide_when_all_commands_are_zero = true };
+        return .{ .unit = .count, .row = .unless_all_zero };
+    if (comptime std.mem.eql(u8, field_name, "cpu_time"))
+        return .{ .unit = .nanoseconds, .row = .never };
     return .{ .unit = .count };
 }
 
@@ -547,6 +560,7 @@ fn outlierShareText(buf: *[32]u8, m: Measurement) []const u8 {
 // --- Resource usage ---
 
 const SampleResourceUsage = struct {
+    cpu_time: u64,
     peak_rss: u64,
     minor_faults: u64,
     major_faults: u64,
@@ -591,16 +605,24 @@ fn sampleResourceUsage(rus: process.Child.ResourceUsageStatistics) error{Missing
         const x86_ru: *const X86KernelRusage = @ptrCast(&ru);
         const peak_rss_kib: u64 = @intCast(@max(x86_ru.maxrss, 0));
         return .{
+            .cpu_time = nanosecondsOf(x86_ru.utime) + nanosecondsOf(x86_ru.stime),
             .peak_rss = peak_rss_kib * 1024,
             .minor_faults = @intCast(@max(x86_ru.minflt, 0)),
             .major_faults = @intCast(@max(x86_ru.majflt, 0)),
         };
     }
     return .{
+        .cpu_time = nanosecondsOf(ru.utime) + nanosecondsOf(ru.stime),
         .peak_rss = @intCast(rus.getMaxRss().?),
         .minor_faults = @intCast(@max(ru.minflt, 0)),
         .major_faults = @intCast(@max(ru.majflt, 0)),
     };
+}
+
+fn nanosecondsOf(time: anytype) u64 {
+    const seconds: u64 = @intCast(@max(time.sec, 0));
+    const microseconds: u64 = @intCast(@max(time.usec, 0));
+    return seconds * std.time.ns_per_s + microseconds * std.time.ns_per_us;
 }
 
 // --- Comparison cells ---
@@ -880,7 +902,7 @@ fn printResultsTable(
     inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
         const m = @field(measurements, field.name);
         const meta = measurementFieldMeta(field.name);
-        if (!meta.hide_when_all_commands_are_zero or show_major_faults) {
+        if (meta.hasRow(show_major_faults)) {
             const cell: ?ChangeCell = if (with_change)
                 .of(m, changes, field.name, all_commands_have_two_samples)
             else
@@ -950,7 +972,7 @@ const outlier_note_min_metrics: u32 = 2;
 fn measurementsTriggerOutlierNote(m: Command.Measurements) bool {
     var count: u32 = 0;
     inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        if (@field(m, field.name).hasManyOutliers()) {
+        if (measurementFieldMeta(field.name).row != .never and @field(m, field.name).hasManyOutliers()) {
             count += 1;
             if (count >= outlier_note_min_metrics) return true;
         }
@@ -1241,6 +1263,7 @@ fn finishSampleMeasurement(
     };
     return .{ .sample = .{
         .wall_time = @intCast(duration.toNanoseconds()),
+        .cpu_time = resource_usage.cpu_time,
         .peak_rss = resource_usage.peak_rss,
         .minor_faults = resource_usage.minor_faults,
         .major_faults = resource_usage.major_faults,
@@ -2111,6 +2134,8 @@ fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !v
             try s.objectField(field.name);
             try writeJsonMeasurement(&s, @field(cmd.measurements, field.name));
         }
+        try s.objectField("ratios");
+        try writeJsonRatios(&s, cmd.measurements);
         try s.objectField("compared_to_first");
         try writeJsonChanges(&s, cmd.changes);
         if (config.samples_stopped_by != null) {
@@ -2139,6 +2164,15 @@ fn writeJsonConfig(s: *std.json.Stringify, config: JsonRunConfig) !void {
     try s.write(config.warmup);
     try s.objectField("allow_failures");
     try s.write(config.allow_failures);
+    try s.endObject();
+}
+
+fn writeJsonRatios(s: *std.json.Stringify, m: Command.Measurements) !void {
+    try s.beginObject();
+    try s.objectField("instructions_per_cycle");
+    try s.write(stats.ratioOfTotals(m.instructions, m.cpu_cycles));
+    try s.objectField("cache_misses_per_reference");
+    try s.write(stats.ratioOfTotals(m.cache_misses, m.cache_references));
     try s.endObject();
 }
 
@@ -2991,6 +3025,7 @@ fn measurementsFill(each: Measurement) Command.Measurements {
 fn measurementsFromParts(wall: Measurement, rss: Measurement, count: Measurement) Command.Measurements {
     return .{
         .wall_time = wall,
+        .cpu_time = wall,
         .peak_rss = rss,
         .minor_faults = count,
         .major_faults = count,
@@ -3279,6 +3314,7 @@ fn tableAlignmentInvariantsTest(mode: Io.Terminal.Mode, case: TableAlignmentCase
         .zero_delta => {
             const compare = Command.Measurements{
                 .wall_time = f.wall,
+                .cpu_time = f.wall,
                 .peak_rss = f.zero_delta_rss,
                 .minor_faults = f.faults,
                 .major_faults = f.wall,
@@ -3352,6 +3388,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         failed_sample_count: u64,
         argv: []const []const u8,
         wall_time: JsonMeasurementV1,
+        cpu_time: JsonMeasurementV1,
         peak_rss: JsonMeasurementV1,
         minor_faults: JsonMeasurementV1,
         major_faults: JsonMeasurementV1,
@@ -3360,6 +3397,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         cache_references: JsonMeasurementV1,
         cache_misses: JsonMeasurementV1,
         branch_misses: JsonMeasurementV1,
+        ratios: struct { instructions_per_cycle: ?f64, cache_misses_per_reference: ?f64 },
         compared_to_first: ?struct {},
     };
     const Parsed = struct {
@@ -3412,6 +3450,8 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         );
     }
 
+    try std.testing.expectEqual(@as(?f64, 1), result.ratios.instructions_per_cycle);
+    try std.testing.expectEqual(@as(?f64, 1), result.ratios.cache_misses_per_reference);
     try std.testing.expect(result.compared_to_first == null);
 
     config.max_samples_requested = null;
@@ -3428,7 +3468,7 @@ test "[unit] - [JSON comparison]: writes each change with its range, and null wh
         .{ .changes = null, .want = "null" },
         .{
             .changes = .{ .wall_time = changeForTest(-0.5, -0.625, 0.25), .peak_rss = .{ .center = 2, .range = null } },
-            .want = "{\"wall_time\":{\"change\":-0.5,\"low\":-0.625,\"high\":0.25}," ++
+            .want = "{\"wall_time\":{\"change\":-0.5,\"low\":-0.625,\"high\":0.25},\"cpu_time\":null," ++
                 "\"peak_rss\":{\"change\":2,\"low\":null,\"high\":null}," ++
                 "\"minor_faults\":null,\"major_faults\":null,\"cpu_cycles\":null,\"instructions\":null," ++
                 "\"cache_references\":null,\"cache_misses\":null,\"branch_misses\":null}",
@@ -3521,11 +3561,13 @@ test "[unit] - [JSON samples]: writes one entry per round and leaves the summary
         \\        "position": [1,2,1],
         \\        "exit_code": [0,0,0],
         \\        "wall_time": [10,11,12],
+        \\        "cpu_time": [0,0,0],
         \\        "peak_rss": [0,0,0],
         ,
         \\        "position": [2,1,2],
         \\        "exit_code": [0,7,0],
         \\        "wall_time": [0,0,0],
+        \\        "cpu_time": [0,0,0],
         \\        "peak_rss": [4096,8192,12288],
         ,
         \\        "branch_misses": [0,0,0]
@@ -4069,12 +4111,15 @@ test "[failure] - [resource use]: missing wait4 data is not a zero sample" {
 
     var ru: std.posix.rusage = std.mem.zeroes(std.posix.rusage);
     const zero_faults = try sampleResourceUsage(.{ .rusage = ru });
+    try std.testing.expectEqual(@as(u64, 0), zero_faults.cpu_time);
     try std.testing.expectEqual(@as(u64, 0), zero_faults.peak_rss);
     try std.testing.expectEqual(@as(u64, 0), zero_faults.minor_faults);
     try std.testing.expectEqual(@as(u64, 0), zero_faults.major_faults);
 
     if (builtin.cpu.arch == .x86) {
         var x86_ru: X86KernelRusage = std.mem.zeroes(X86KernelRusage);
+        x86_ru.utime = .{ .sec = 2, .usec = 3 };
+        x86_ru.stime = .{ .sec = 1, .usec = 999_999 };
         x86_ru.maxrss = 4;
         x86_ru.minflt = 2;
         x86_ru.majflt = 1;
@@ -4083,11 +4128,14 @@ test "[failure] - [resource use]: missing wait4 data is not a zero sample" {
             std.mem.asBytes(&x86_ru),
         );
     } else {
+        ru.utime = .{ .sec = 2, .usec = 3 };
+        ru.stime = .{ .sec = 1, .usec = 999_999 };
         ru.maxrss = 4;
         ru.minflt = 2;
         ru.majflt = 1;
     }
     const nonzero = try sampleResourceUsage(.{ .rusage = ru });
+    try std.testing.expectEqual(@as(u64, 4_000_002_000), nonzero.cpu_time);
     try std.testing.expectEqual(@as(u64, 4096), nonzero.peak_rss);
     try std.testing.expectEqual(@as(u64, 2), nonzero.minor_faults);
     try std.testing.expectEqual(@as(u64, 1), nonzero.major_faults);
@@ -4975,6 +5023,7 @@ fn reportCommandForTest(which: enum { a, b, c, zero, extreme }, count: u64) Comm
     const measurements: Command.Measurements = switch (which) {
         .a => .{
             .wall_time = m(.nanoseconds, 659_000, 27_800, 638_000, 719_000, 1, count),
+            .cpu_time = m(.nanoseconds, 123_456_789_012_345, 98_765_432_109, 1, 234_567_890_123_456, count, count),
             .peak_rss = m(.bytes, 1_160_000, 23_200, 1_150_000, 1_220_000, 0, count),
             .minor_faults = m(.count, 62.3, 0.58, 60, 63, 0, count),
             .major_faults = m(.count, 0, 0, 0, 0, 0, count),
@@ -4986,6 +5035,7 @@ fn reportCommandForTest(which: enum { a, b, c, zero, extreme }, count: u64) Comm
         },
         .b => .{
             .wall_time = m(.nanoseconds, 1_500_000, 100_000, 1_000_000, 2_000_000, 12, count),
+            .cpu_time = m(.nanoseconds, 123_456_789_012_345, 98_765_432_109, 1, 234_567_890_123_456, count, count),
             .peak_rss = m(.bytes, 999_500, 500, 999_000, 1_000_000, 0, count),
             .minor_faults = m(.count, 62.300001, 0.58, 60, 63, 0, count),
             .major_faults = m(.count, 1, 0.5, 0, 3, 0, count),
@@ -4997,6 +5047,7 @@ fn reportCommandForTest(which: enum { a, b, c, zero, extreme }, count: u64) Comm
         },
         .c => .{
             .wall_time = m(.nanoseconds, 3_600_000_000, 600_000_000, 1_000_000, 59_999_999_999, 0, count),
+            .cpu_time = m(.nanoseconds, 123_456_789_012_345, 98_765_432_109, 1, 234_567_890_123_456, count, count),
             .peak_rss = m(.bytes, 1_100_000_000, 1_000_000, 1_050_000_000, 1_150_000_000, 1200, count),
             .minor_faults = m(.count, 620, 5, 600, 640, 0, count),
             .major_faults = m(.count, 0, 0, 0, 0, 0, count),
