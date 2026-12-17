@@ -67,9 +67,8 @@ const usage_rest =
     \\  Zebrac waits only for the program it starts. Work that the program
     \\  leaves in the background can overlap later samples.
     \\
-    \\  All runs share zebrac's standard input, warmups included. The first
-    \\  run that reads it uses it up. Let every run open its own input:
-    \\    zebrac "sh -c 'sha256sum < data.bin'"
+    \\  All runs share zebrac's standard input, and the first run that reads
+    \\  it uses it up. With --input, every run reads the file from its start.
     \\
     \\What gets measured, in every run:
     \\  wall_time         from just before the start until the program ends
@@ -101,6 +100,7 @@ const usage_rest =
     \\    -i, --min-samples <n>    minimum measured runs per command [6]
     \\    -a, --max-samples <n>    maximum measured runs per command [10000]
     \\    -w, --warmup <n>         unmeasured runs before sampling [3]
+    \\    --input <file>           standard input of every run
     \\    -f, --allow-failures     keep runs that exit with an error, count
     \\                             them, and print the first one's stderr
     \\
@@ -147,6 +147,7 @@ const usage_rest =
     \\  zebrac ./app-old ./app-new
     \\  zebrac --duration 2000 --warmup 5 './myapp --flag'
     \\  zebrac "'./build/my app'" "'./build/my app' --release"
+    \\  zebrac --input data.txt 'gzip -c' 'zstd -c'
     \\  zebrac --json -- './myapp'
     \\  zebrac --quiet --json ./ci.json './myapp'
     \\
@@ -207,7 +208,8 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = "first is the baseline" },
         .{ .haystack = usage_text, .needle = "waits only for the program it starts" },
         .{ .haystack = usage_text, .needle = "can overlap later samples" },
-        .{ .haystack = usage_text, .needle = "share zebrac's standard input" },
+        .{ .haystack = usage_text, .needle = "every run reads the file from its start" },
+        .{ .haystack = usage_text, .needle = "--input <file>" },
         .{ .haystack = usage_text, .needle = "largest memory of one process, not their sum" },
         .{ .haystack = usage_text, .needle = "include children that the program waited for" },
         .{ .haystack = usage_text, .needle = "leaves the row out" },

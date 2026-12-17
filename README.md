@@ -91,7 +91,7 @@ Commands run in rounds. Each round runs every command once, in a changing order.
 
 zebrac waits only for the program it starts. Work that the program leaves in the background can overlap later samples, so let the program wait for it.
 
-All runs share zebrac's standard input, warmups included. The first run that reads it uses it up, and later runs see its end. To give every run the same data, name the file in the command, or open it there: `zebrac "sh -c 'sha256sum < data.bin'"`. The shell is then part of what you measure.
+All runs share zebrac's standard input, warmups included. The first run that reads it uses it up, and later runs see its end. For a program that reads its input, use `--input FILE`: zebrac opens the file anew for every run, before the time starts.
 
 ## What it measures
 
@@ -124,6 +124,9 @@ zebrac --min-samples 20 --max-samples 20 --warmup 3 ./app-old ./app-new
 
 # a path with a space; the inner quotes must reach zebrac
 zebrac "'./build/my app'" "'./build/my app' --release"
+
+# programs that read standard input; every run gets the whole file
+zebrac --input data.txt 'gzip -c' 'zstd -c'
 
 # CI: no table, only JSON
 zebrac --quiet --json ./ci-results.json './myapp'
@@ -160,7 +163,7 @@ jq '.results[0].wall_time.mean' zebrac-results.json
 - The root has `schema_version`, `zebrac_version`, `config`, and `results`.
 - Each result has `command`, `argv`, `sample_count`, `failed_sample_count`, and the metrics in nanoseconds, bytes, and counts.
 - Each metric has `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, and `unit`.
-- `config` has `max_samples_requested`, which is `null` unless the requested maximum was above the cap of 10,000.
+- `config` has the options of the run. `input` is the path given with `--input`, or `null`, and `max_samples_requested` is `null` unless the requested maximum was above the cap of 10,000.
 - `ratios` in each result has `instructions_per_cycle` and `cache_misses_per_reference`. They divide the totals of all samples, and are `null` when there is nothing to divide by.
 - `compared_to_first` in each later result has the `change`, and the `low` and `high` end of its 95% range, for every metric. They are fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and the first result has only `null`.
 - JSON holds only UTF-8 text, so `--json` refuses a command with other bytes before anything runs.

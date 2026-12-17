@@ -1292,13 +1292,13 @@ fn runMeasuredSample(
     if (stderr_capture) |capture_buf| capture_buf.reset();
     if (child_exit_notifier) |notifier|
         notifier.prepare() catch return error.TargetWaitFailed;
-    const stderr_pipe = openStderrPipe(stderr_capture != null) catch |err| {
+    const streams = launcher.openStreams(stderr_capture != null) catch |err| {
         printCannotExecute(bar, command, err);
         return error.TargetStartFailed;
     };
 
     const start: Io.Timestamp = .now(io, .awake);
-    var child = startTarget(launcher, &command.program, stderr_pipe, true) catch |err| {
+    var child = startTarget(launcher, &command.program, streams, true) catch |err| {
         printCannotExecute(bar, command, err);
         return error.TargetStartFailed;
     };
@@ -1337,8 +1337,8 @@ fn runWarmup(
     if (stderr_capture) |capture_buf| capture_buf.reset();
     if (child_exit_notifier) |notifier|
         notifier.prepare() catch return error.TargetWaitFailed;
-    const stderr_pipe = try openStderrPipe(stderr_capture != null);
-    var child = try startTarget(launcher, &command.program, stderr_pipe, false);
+    const streams = try launcher.openStreams(stderr_capture != null);
+    var child = try startTarget(launcher, &command.program, streams, false);
     const term = if (stderr_capture) |capture_buf|
         (try waitChildAndDrainStderr(io, &child, .now(io, .awake), capture_buf, child_exit_notifier)).term
     else
@@ -1676,6 +1676,20 @@ fn checkJsonDestination(io: Io, dir: Io.Dir, path: []const u8) !void {
     try dir.access(io, parent, .{ .write = true, .execute = true });
 }
 
+fn checkInput(io: Io, dir: Io.Dir, path: []const u8) !void {
+    const stat = try dir.statFile(io, path, .{});
+    if (stat.kind == .directory) return error.IsDir;
+    if (stat.kind != .file and !std.mem.eql(u8, path, "/dev/null")) return error.NotOpenedAnew;
+    try dir.access(io, path, .{ .read = true });
+}
+
+fn inputErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NotOpenedAnew => "every run reads it from the start, so it must be a regular file",
+        else => jsonFileErrorMessage(err),
+    };
+}
+
 fn existingJsonFilePermissions(io: Io, path: []const u8) !?Io.File.Permissions {
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -1723,6 +1737,7 @@ fn runMain(init: process.Init.Minimal) !void {
     var color: ColorMode = .auto;
     var allow_failures = false;
     var json_path: ?[]const u8 = null;
+    var input_path: ?[:0]const u8 = null;
     var quiet = false;
     var export_samples = false;
     var requested_min_samples: ?u64 = null;
@@ -1754,6 +1769,13 @@ fn runMain(init: process.Init.Minimal) !void {
             return process.cleanExit(io);
         } else if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--duration")) {
             duration_ms = parseFlagInt(u64, args, &arg_i, arg);
+        } else if (std.mem.eql(u8, arg, "--input")) {
+            arg_i += 1;
+            if (arg_i >= args.len) {
+                std.debug.print("'{s}' requires a file.\n{s}", .{ arg, help.short_usage });
+                process.exit(1);
+            }
+            input_path = args[arg_i];
         } else if (std.mem.eql(u8, arg, "--color")) {
             arg_i += 1;
             if (arg_i >= args.len) {
@@ -1849,6 +1871,18 @@ fn runMain(init: process.Init.Minimal) !void {
         @branchHint(.cold);
         std.debug.print("error: --samples needs --json, which names the file\n", .{});
         process.exit(1);
+    }
+    if (input_path) |path| {
+        checkInput(io, .cwd(), path) catch |err| {
+            @branchHint(.cold);
+            std.debug.print("error: cannot use '{s}' as input: {s}\n", .{ path, inputErrorMessage(err) });
+            process.exit(1);
+        };
+        if (json_path != null and !std.unicode.utf8ValidateSlice(path)) {
+            @branchHint(.cold);
+            std.debug.print("error: --json needs the name of the input file in UTF-8\n", .{});
+            process.exit(1);
+        }
     }
     if (json_path != null) {
         if (firstCommandWithoutJsonText(commands.items)) |command_index| {
@@ -1956,6 +1990,7 @@ fn runMain(init: process.Init.Minimal) !void {
         process.exit(1);
     };
     defer launcher.deinit();
+    launcher.input_path = if (input_path) |path| path.ptr else null;
 
     const bench_config = CommandBenchmarkConfig{
         .launcher = &launcher,
@@ -2048,6 +2083,7 @@ fn runMain(init: process.Init.Minimal) !void {
             .max_samples_requested = max_samples_clamped_from,
             .warmup = warmup,
             .allow_failures = allow_failures,
+            .input = input_path,
             .samples_stopped_by = if (export_samples) stop_reason else null,
         };
         printJsonOutput(&file_writer.interface, commands.items, json_config) catch |err| {
@@ -2087,6 +2123,7 @@ const JsonRunConfig = struct {
     max_samples_requested: ?u64,
     warmup: usize,
     allow_failures: bool,
+    input: ?[]const u8 = null,
     samples_stopped_by: ?StopReason = null,
 };
 
@@ -2164,6 +2201,8 @@ fn writeJsonConfig(s: *std.json.Stringify, config: JsonRunConfig) !void {
     try s.write(config.warmup);
     try s.objectField("allow_failures");
     try s.write(config.allow_failures);
+    try s.objectField("input");
+    try s.write(config.input);
     try s.endObject();
 }
 
@@ -2303,31 +2342,18 @@ fn closeChildPipes(child: *process.Child) void {
     child.id = null;
 }
 
-fn openStderrPipe(wanted: bool) error{SystemResources}!?[2]fd_t {
-    if (!wanted) return null;
-    var pipe: [2]fd_t = undefined;
-    if (std.os.linux.errno(std.os.linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SystemResources;
-    return pipe;
-}
-
 fn startTarget(
     launcher: *launch.Launcher,
     program: *const launch.Program,
-    stderr_pipe: ?[2]fd_t,
+    streams: launch.Streams,
     request_resource_usage: bool,
 ) launch.StartError!process.Child {
-    errdefer if (stderr_pipe) |pipe| {
-        _ = std.os.linux.close(pipe[0]);
-    };
-    defer if (stderr_pipe) |pipe| {
-        _ = std.os.linux.close(pipe[1]);
-    };
     return .{
-        .id = try launcher.start(program, if (stderr_pipe) |pipe| pipe[1] else null),
+        .id = try launcher.start(program, streams),
         .thread_handle = {},
         .stdin = null,
         .stdout = null,
-        .stderr = if (stderr_pipe) |pipe| .{ .handle = pipe[0], .flags = .{ .nonblocking = false } } else null,
+        .stderr = if (streams.stderr) |pipe| .{ .handle = pipe[0], .flags = .{ .nonblocking = false } } else null,
         .request_resource_usage_statistics = request_resource_usage,
     };
 }
@@ -3411,6 +3437,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
             max_samples_requested: ?u64,
             warmup: usize,
             allow_failures: bool,
+            input: ?[]const u8,
         },
         results: []JsonResultV1,
     };
@@ -4283,7 +4310,7 @@ const TargetForTest = struct {
 
     fn start(self: *TargetForTest, argv: []const []const u8, pipe_stderr: bool) !process.Child {
         const program: launch.Program = try .prepare(self.arena.allocator(), argv, "/usr/bin:/bin");
-        return startTarget(&self.launcher, &program, try openStderrPipe(pipe_stderr), false);
+        return startTarget(&self.launcher, &program, try self.launcher.openStreams(pipe_stderr), false);
     }
 };
 

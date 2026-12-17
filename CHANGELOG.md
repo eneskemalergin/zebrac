@@ -9,6 +9,7 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ### Added
 
+- **Input for every run** (`--input FILE`): every run, warmups included, reads the file from its start. Before, only the first run saw redirected input, and the others measured a program without any.
 - **CPU time** (`--json`): `cpu_time` is a metric like the others, with its summary, its samples, and its comparison. It counts all cores together, so it shows whether a program does less work or only spreads it.
 - **Counter ratios** (`--json`): each result has `ratios`, with `instructions_per_cycle` and `cache_misses_per_reference`.
 

@@ -6,6 +6,7 @@
 //! own memory, and Linux would report that memory as the peak RSS of the program.
 //! A start that fails leaves its error in a shared page. The parent reads it after the
 //! child has ended, so it wakes up once per run and not a second time beside the program.
+//! With an input file, every run gets it opened anew, so each one reads all of it.
 //! Between fork and exec, the child makes system calls only.
 
 const std = @import("std");
@@ -19,6 +20,7 @@ pub const StartError = error{
     FileBusy,
     FileNotFound,
     FileSystem,
+    InputNotReadable,
     InvalidExe,
     IsDir,
     NameTooLong,
@@ -64,18 +66,25 @@ pub const Program = struct {
     }
 };
 
+pub const Streams = struct {
+    input: ?fd_t = null,
+    stderr: ?[2]fd_t = null,
+
+    fn closeChildEnds(self: Streams) void {
+        if (self.input) |fd| _ = linux.close(fd);
+        if (self.stderr) |pipe| _ = linux.close(pipe[1]);
+    }
+};
+
 pub const Launcher = struct {
     environment: [*:null]const ?[*:0]const u8,
+    input_path: ?[*:0]const u8 = null,
     null_fd: fd_t,
     failure: *u32,
 
     pub fn init(environment: [*:null]const ?[*:0]const u8) StartError!Launcher {
-        const opened = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        try check(opened);
-        defer _ = linux.close(@intCast(opened));
-        const null_fd = linux.fcntl(@intCast(opened), linux.F.DUPFD_CLOEXEC, linux.STDERR_FILENO + 1);
-        try check(null_fd);
-        errdefer _ = linux.close(@intCast(null_fd));
+        const null_fd = try openAboveStreams("/dev/null", .RDWR);
+        errdefer _ = linux.close(null_fd);
         const page = std.posix.mmap(
             null,
             std.heap.page_size_min,
@@ -86,7 +95,7 @@ pub const Launcher = struct {
         ) catch return error.SystemResources;
         return .{
             .environment = environment,
-            .null_fd = @intCast(null_fd),
+            .null_fd = null_fd,
             .failure = @ptrCast(page.ptr),
         };
     }
@@ -98,11 +107,29 @@ pub const Launcher = struct {
         self.* = undefined;
     }
 
-    pub fn start(self: *Launcher, program: *const Program, stderr_fd: ?fd_t) StartError!linux.pid_t {
+    pub fn openStreams(self: *const Launcher, pipe_stderr: bool) StartError!Streams {
+        var streams: Streams = .{};
+        if (self.input_path) |path| {
+            streams.input = openAboveStreams(path, .RDONLY) catch return error.InputNotReadable;
+        }
+        errdefer streams.closeChildEnds();
+        if (pipe_stderr) {
+            var pipe: [2]fd_t = undefined;
+            try check(linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+            streams.stderr = pipe;
+        }
+        return streams;
+    }
+
+    pub fn start(self: *Launcher, program: *const Program, streams: Streams) StartError!linux.pid_t {
+        defer streams.closeChildEnds();
+        errdefer if (streams.stderr) |pipe| {
+            _ = linux.close(pipe[0]);
+        };
         @atomicStore(u32, self.failure, 0, .monotonic);
         const rc = linux.fork();
+        if (rc == 0) self.becomeProgram(program, streams);
         try check(rc);
-        if (rc == 0) self.becomeProgram(program, stderr_fd orelse self.null_fd);
         return @intCast(rc);
     }
 
@@ -111,15 +138,17 @@ pub const Launcher = struct {
         return if (value == 0) null else startError(@enumFromInt(value));
     }
 
-    fn becomeProgram(self: *Launcher, program: *const Program, stderr_fd: fd_t) noreturn {
-        const last = self.execute(program, stderr_fd);
+    fn becomeProgram(self: *Launcher, program: *const Program, streams: Streams) noreturn {
+        const last = self.execute(program, streams);
         @atomicStore(u32, self.failure, @intFromEnum(last), .monotonic);
         linux.exit_group(127);
     }
 
-    fn execute(self: *Launcher, program: *const Program, stderr_fd: fd_t) linux.E {
-        for ([_][2]fd_t{ .{ self.null_fd, linux.STDOUT_FILENO }, .{ stderr_fd, linux.STDERR_FILENO } }) |pair| {
-            const errno = linux.errno(linux.dup2(pair[0], pair[1]));
+    fn execute(self: *Launcher, program: *const Program, streams: Streams) linux.E {
+        const stderr_fd = if (streams.stderr) |pipe| pipe[1] else self.null_fd;
+        for ([_]?fd_t{ streams.input, self.null_fd, stderr_fd }, 0..) |source, stream| {
+            const fd = source orelse continue;
+            const errno = linux.errno(linux.dup2(fd, @intCast(stream)));
             if (errno != .SUCCESS) return errno;
         }
         var denied = false;
@@ -135,6 +164,16 @@ pub const Launcher = struct {
         return if (denied) .ACCES else last;
     }
 };
+
+fn openAboveStreams(path: [*:0]const u8, mode: std.posix.ACCMODE) StartError!fd_t {
+    const opened = linux.open(path, .{ .ACCMODE = mode, .CLOEXEC = true }, 0);
+    try check(opened);
+    if (opened > linux.STDERR_FILENO) return @intCast(opened);
+    defer _ = linux.close(@intCast(opened));
+    const moved = linux.fcntl(@intCast(opened), linux.F.DUPFD_CLOEXEC, linux.STDERR_FILENO + 1);
+    try check(moved);
+    return @intCast(moved);
+}
 
 fn check(rc: usize) StartError!void {
     const errno = linux.errno(rc);
@@ -163,11 +202,11 @@ fn startError(errno: linux.E) StartError {
 
 const environment_for_test: [:null]const ?[*:0]const u8 = &.{ "PATH=/usr/bin:/bin", "ZEBRAC_TEST=a b" };
 
-fn exitStatusForTest(launcher: *Launcher, argv: []const []const u8, stderr_fd: ?fd_t, search_path: []const u8) !u32 {
+fn exitStatusForTest(launcher: *Launcher, argv: []const []const u8, streams: Streams, search_path: []const u8) !u32 {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const program = try Program.prepare(arena.allocator(), argv, search_path);
-    const pid = try launcher.start(&program, stderr_fd);
+    const pid = try launcher.start(&program, streams);
     var status: u32 = undefined;
     while (linux.errno(linux.wait4(pid, @ptrCast(&status), 0, null)) == .INTR) {}
     if (launcher.failureOfEndedChild()) |err| return err;
@@ -179,25 +218,41 @@ test "[integration] - [program start]: passes arguments and environment and retu
     defer launcher.deinit();
     const script = "test \"$1\" = \"x  y\" && test -z \"$2\" && test $# = 2 && test \"$ZEBRAC_TEST\" = \"a b\" && exit 7";
     const argv = [_][]const u8{ "sh", "-c", script, "name", "x  y", "" };
-    try std.testing.expectEqual(@as(u32, 7), try exitStatusForTest(&launcher, &argv, null, "/nowhere:/usr/bin:/bin"));
+    try std.testing.expectEqual(@as(u32, 7), try exitStatusForTest(&launcher, &argv, .{}, "/nowhere:/usr/bin:/bin"));
 }
 
 test "[integration] - [program start]: gives the child null output, the stderr pipe, and nothing else" {
     var launcher = try Launcher.init(environment_for_test.ptr);
     defer launcher.deinit();
     try std.testing.expect(launcher.null_fd > linux.STDERR_FILENO);
-    var pipe: [2]fd_t = undefined;
-    try check(linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    const streams = try launcher.openStreams(true);
+    const pipe = streams.stderr.?;
     defer _ = linux.close(pipe[0]);
     const script = "echo lost; output=$(readlink /proc/$$/fd/1); echo $output >&2; test -e /proc/$$/fd/$1 && echo leak >&2; exit 0";
     var digits: [12]u8 = undefined;
     const null_fd = try std.fmt.bufPrint(&digits, "{d}", .{launcher.null_fd});
-    const status = try exitStatusForTest(&launcher, &.{ "/bin/sh", "-c", script, "name", null_fd }, pipe[1], "");
-    _ = linux.close(pipe[1]);
+    const status = try exitStatusForTest(&launcher, &.{ "/bin/sh", "-c", script, "name", null_fd }, streams, "");
     var text: [64]u8 = undefined;
     const length = try std.posix.read(pipe[0], &text);
     try std.testing.expectEqual(@as(u32, 0), status);
     try std.testing.expectEqualStrings("/dev/null\n", text[0..length]);
+}
+
+test "[integration] - [program input]: every start reads the whole file, whatever the last one left" {
+    var launcher = try Launcher.init(environment_for_test.ptr);
+    defer launcher.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = "one\ntwo\nthree\n" });
+    var path_buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/input", .{tmp.sub_path}, 0);
+    launcher.input_path = path.ptr;
+    for ([_][]const u8{ "exit $(wc -l)", "read first; exit 3", "exit $(wc -l)" }) |script| {
+        const streams = try launcher.openStreams(false);
+        try std.testing.expectEqual(@as(u32, 3), try exitStatusForTest(&launcher, &.{ "/bin/sh", "-c", script }, streams, ""));
+    }
+    launcher.input_path = "/no/such/input";
+    try std.testing.expectError(error.InputNotReadable, launcher.openStreams(true));
 }
 
 test "[failure] - [program start]: reports why a program did not start, and forgets it for the next one" {
@@ -213,8 +268,8 @@ test "[failure] - [program start]: reports why a program did not start, and forg
         .{ .name = "/etc/passwd/x", .want = error.NotDir },
     };
     for (cases) |c| {
-        try std.testing.expectError(c.want, exitStatusForTest(&launcher, &.{c.name}, null, c.search_path));
-        try std.testing.expectEqual(@as(u32, 0), try exitStatusForTest(&launcher, &.{"/bin/true"}, null, ""));
+        try std.testing.expectError(c.want, exitStatusForTest(&launcher, &.{c.name}, .{}, c.search_path));
+        try std.testing.expectEqual(@as(u32, 0), try exitStatusForTest(&launcher, &.{"/bin/true"}, .{}, ""));
     }
 }
 
