@@ -7,11 +7,21 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-19
+
+0.6.7 can give every run the same input, and adds CPU time and two counter ratios to the JSON. The table and all existing JSON fields are the same as in 0.6.6.
+
+One change needs action:
+
+- **Use `--input FILE` in place of redirected input.** With `zebrac 'gzip -c' < data.txt`, only the first run sees the data, and it is usually a warmup. All measured runs then work on empty input.
+
 ### Added
 
-- **Input for every run** (`--input FILE`): every run, warmups included, reads the file from its start. Before, only the first run saw redirected input, and the others measured a program without any.
+- **Input for every run** (`--input FILE`): every run, warmups included, reads the file from its start. zebrac opens it before the time starts. The JSON names the file as `input` in `config`.
 - **CPU time** (`--json`): `cpu_time` is a metric like the others, with its summary, its samples, and its comparison. It counts all cores together, so it shows whether a program does less work or only spreads it.
 - **Counter ratios** (`--json`): each result has `ratios`, with `instructions_per_cycle` and `cache_misses_per_reference`.
+  - Both divide the totals of all samples, so a short unusual run does not weigh as much as a long one.
+  - A ratio is `null` when the command has no cycles or no cache references.
 
 ## [0.6.6] - 2026-12-08
 
@@ -364,6 +374,7 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - **MIT license**
 - `--help` flag with grouped Sampling and Output sections
 
+[0.6.7]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.7
 [0.6.6]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.6
 [0.6.5]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.5
 [0.6.4]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.4
