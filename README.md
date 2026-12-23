@@ -19,7 +19,7 @@
   <a href="https://github.com/eneskemalergin/zebrac/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/zebrac/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;logo=githubactions&amp;logoColor=white" alt="CI status"></a>
   <a href="https://github.com/eneskemalergin/zebrac/releases/latest"><img src="https://img.shields.io/github/v/release/eneskemalergin/zebrac?style=flat-square&amp;label=release&amp;color=8B5CF6" alt="Latest release"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Linux-x86%20%7C%20x86__64%20%7C%20aarch64%20%7C%20riscv64-64748B?style=flat-square" alt="Linux on x86, x86_64, aarch64, and riscv64"></a>
-  <a href="#build"><img src="https://img.shields.io/badge/Zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Built with Zig 0.16.0"></a>
+  <a href="#build"><img src="https://img.shields.io/badge/Zig-0.16%20%7C%200.17-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Builds with Zig 0.16 and 0.17"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -98,7 +98,7 @@ All runs share zebrac's standard input, warmups included. The first run that rea
 - `wall_time`: from just before zebrac starts the program until that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller.
 - `cpu_time`, in the JSON only: the time on all CPU cores together, in the program and in the kernel, including children the program waited for. More than `wall_time` means that several cores worked at once.
 - `peak_rss`: the maximum resident memory that Linux `wait4` returns. It is the largest single process among the program and the children it waited for, not their sum. Linux counts memory in batches, so a program of only a few pages can show 0.
-- `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none.
+- `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none. Starting a program adds about ten minor faults of zebrac's own. That number is the same for every command of one run, but can differ by one or two between runs, so compare fault counts within one run.
 - `cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, and `branch_misses`: CPU counters for user-mode work, as `perf stat -e cycles:u` counts it. Time in the kernel is part of `wall_time` but not of `cpu_cycles`.
 
 Every run gets new counters, and zebrac refuses a count that does not cover the whole run. The two cache events are the CPU's generic ones. They usually count the last-level cache, but this differs between CPUs, so compare them only on the same machine.
@@ -179,7 +179,7 @@ To compare tools on run time and peak memory together, [isocost](https://github.
 
 ## Build
 
-[Zig](https://ziglang.org/) 0.16.0.
+The same source builds with [Zig](https://ziglang.org/) 0.16.0 and 0.17.1. The ready-made binaries are built with 0.16.0.
 
 ```bash
 git clone https://github.com/eneskemalergin/zebrac
@@ -188,8 +188,8 @@ zig build
 ./zig-out/bin/zebrac --help
 ```
 
-- `zig build` makes a stripped ReleaseFast binary for this machine. `-Doptimize=Debug` makes a Debug one.
-- `zig build test` and `zig build test-release` run the tests in Debug and ReleaseFast. `zig build ci` runs both and the format check.
+- `zig build` makes an optimized, stripped binary for this machine. For a Debug one, use `-Doptimize=Debug` with 0.16 or `-Doptimize=debug` with 0.17.
+- `zig build test` and `zig build test-release` run the tests in Debug and ReleaseFast. `zig build ci` runs both and the format check, which needs 0.16.0.
 - `zig build release` makes the binaries for all four CPU types, as `zig-out/<arch>-linux-zebrac`.
 
 ## Releasing

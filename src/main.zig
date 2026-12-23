@@ -291,11 +291,11 @@ const TableLayout = struct {
         var outlier_buf: [32]u8 = undefined;
         var change_buf: [64]u8 = undefined;
 
-        inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-            const m = @field(measurements, field.name);
-            const meta = measurementFieldMeta(field.name);
+        inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+            const m = @field(measurements, field);
+            const meta = measurementFieldMeta(field);
             if (meta.hasRow(show_major_faults)) {
-                layout.name_w = @max(layout.name_w, row_indent + field.name.len);
+                layout.name_w = @max(layout.name_w, row_indent + field.len);
                 layout.mean_w = @max(layout.mean_w, measureUnit(&unit_buf, m.mean, m.unit));
                 layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, shownSpread(m), m.unit));
                 layout.min_w = @max(layout.min_w, measureUnit(&unit_buf, @floatFromInt(m.min), m.unit));
@@ -303,7 +303,7 @@ const TableLayout = struct {
                 layout.outlier_count_w = @max(layout.outlier_count_w, std.fmt.count("{d}", .{m.outlier_count}));
                 layout.outlier_share_w = @max(layout.outlier_share_w, outlierShareText(&outlier_buf, m).len);
                 if (with_change) {
-                    const cell = ChangeCell.of(m, changes, field.name, all_commands_have_two_samples);
+                    const cell = ChangeCell.of(m, changes, field, all_commands_have_two_samples);
                     layout.change_w = @max(layout.change_w, visibleLen(cell.changeText(&change_buf)));
                     if (cell.range()) |range| {
                         layout.range_low_w = @max(layout.range_low_w, visibleLen(percentText(&change_buf, range.low)));
@@ -335,8 +335,8 @@ const TableLayout = struct {
                 show_major_faults,
                 all_commands_have_two_samples,
             );
-            inline for (@typeInfo(TableLayout).@"struct".fields) |field| {
-                @field(layout, field.name) = @max(@field(layout, field.name), @field(next, field.name));
+            inline for (comptime std.meta.fieldNames(TableLayout)) |field| {
+                @field(layout, field) = @max(@field(layout, field), @field(next, field));
             }
         }
         return layout;
@@ -899,15 +899,15 @@ fn printResultsTable(
     all_commands_have_two_samples: bool,
 ) !void {
     try TableLayout.printHeader(w, terminal, layout, with_change);
-    inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        const m = @field(measurements, field.name);
-        const meta = measurementFieldMeta(field.name);
+    inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+        const m = @field(measurements, field);
+        const meta = measurementFieldMeta(field);
         if (meta.hasRow(show_major_faults)) {
             const cell: ?ChangeCell = if (with_change)
-                .of(m, changes, field.name, all_commands_have_two_samples)
+                .of(m, changes, field, all_commands_have_two_samples)
             else
                 null;
-            try printMeasurement(terminal, layout, m, field.name, cell);
+            try printMeasurement(terminal, layout, m, field, cell);
         }
     }
 }
@@ -971,8 +971,8 @@ const outlier_note_min_metrics: u32 = 2;
 
 fn measurementsTriggerOutlierNote(m: Command.Measurements) bool {
     var count: u32 = 0;
-    inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        if (measurementFieldMeta(field.name).row != .never and @field(m, field.name).hasManyOutliers()) {
+    inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+        if (measurementFieldMeta(field).row != .never and @field(m, field).hasManyOutliers()) {
             count += 1;
             if (count >= outlier_note_min_metrics) return true;
         }
@@ -2167,9 +2167,9 @@ fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !v
         try s.write(cmd.failed_sample_count);
         try s.objectField("argv");
         try s.write(cmd.argv);
-        inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-            try s.objectField(field.name);
-            try writeJsonMeasurement(&s, @field(cmd.measurements, field.name));
+        inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+            try s.objectField(field);
+            try writeJsonMeasurement(&s, @field(cmd.measurements, field));
         }
         try s.objectField("ratios");
         try writeJsonRatios(&s, cmd.measurements);
@@ -2514,7 +2514,7 @@ fn wait4Child(
         var status: u32 = undefined;
         var ru: std.os.linux.rusage = undefined;
         const ru_ptr: ?*std.os.linux.rusage = if (child.request_resource_usage_statistics) &ru else null;
-        const waited = std.os.linux.wait4(pid, &status, flags, ru_ptr);
+        const waited = std.os.linux.wait4(pid, @ptrCast(&status), flags, ru_ptr);
         switch (std.os.linux.errno(waited)) {
             .SUCCESS => {
                 if (waited == 0) return null;
@@ -3042,8 +3042,8 @@ fn testMeasurement(unit: Measurement.Unit) Measurement {
 
 fn measurementsFill(each: Measurement) Command.Measurements {
     var out: Command.Measurements = undefined;
-    inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        @field(out, field.name) = each;
+    inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+        @field(out, field) = each;
     }
     return out;
 }
@@ -3460,8 +3460,8 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
     try std.testing.expectEqual(@as(u64, 2), result.failed_sample_count);
     try std.testing.expectEqual(@as(usize, 1), result.argv.len);
     try std.testing.expectEqualStrings("/bin/true", result.argv[0]);
-    inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-        const measurement = @field(result, field.name);
+    inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+        const measurement = @field(result, field);
         try std.testing.expectEqual(@as(f64, 2), measurement.mean);
         try std.testing.expectEqual(@as(f64, 0), measurement.std_dev);
         try std.testing.expectEqual(@as(u64, 1), measurement.min);
@@ -3472,7 +3472,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
         try std.testing.expectEqual(@as(u64, 0), measurement.outlier_count);
         try std.testing.expectEqual(@as(u64, 2), measurement.sample_count);
         try std.testing.expectEqualStrings(
-            @tagName(measurementFieldMeta(field.name).unit),
+            @tagName(measurementFieldMeta(field).unit),
             measurement.unit,
         );
     }
@@ -3913,7 +3913,7 @@ test "[integration] - [collection mapping]: touched pages are absent after fork"
     }
 
     var status: u32 = undefined;
-    const waited = std.os.linux.waitpid(@intCast(fork_result), &status, 0);
+    const waited = std.os.linux.waitpid(@intCast(fork_result), @ptrCast(&status), 0);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(waited));
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
@@ -5087,9 +5087,9 @@ fn reportCommandForTest(which: enum { a, b, c, zero, extreme }, count: u64) Comm
         .zero, .extreme => blk: {
             const value: u64 = if (which == .zero) 0 else std.math.maxInt(u64);
             var result: Command.Measurements = undefined;
-            inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-                @field(result, field.name) = m(
-                    measurementFieldMeta(field.name).unit,
+            inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+                @field(result, field) = m(
+                    measurementFieldMeta(field).unit,
                     @floatFromInt(value),
                     0,
                     value,
@@ -5169,8 +5169,8 @@ fn reportSummariesForTest(name: []const u8, storage: *[3]Command) ![]Command {
     if (count != 1 and count != 2 and count != 3 and count != 5) return error.UnknownReportCase;
     storage.* = .{ reportCommandForTest(.a, count), reportCommandForTest(.b, count), undefined };
     for (storage[0..2]) |*command| {
-        inline for (@typeInfo(Command.Measurements).@"struct".fields) |field| {
-            const measurement = &@field(command.measurements, field.name);
+        inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
+            const measurement = &@field(command.measurements, field);
             measurement.outlier_count = 0;
             if (count == 1) {
                 measurement.mean = @floatFromInt(measurement.min);

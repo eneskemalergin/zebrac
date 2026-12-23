@@ -4,16 +4,49 @@ on:
   push:
     branches:
       - main
+      - ci/**
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            zig: 0.16.0
+            steps: ci
+          - runner: ubuntu-24.04
+            zig: 0.17.1
+            steps: test test-release release
+          - runner: ubuntu-24.04-arm
+            zig: 0.16.0
+            steps: ci
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig }}
+      - name: CI
+        run: zig build ${{ matrix.steps }} --summary all
+      - name: Measure on ARM
+        if: runner.arch == 'ARM64'
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=2
+          zig build
+          zig-out/bin/zebrac -d 500 /bin/true "sleep 0.01"
+
+  riscv64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: CI
-        run: zig build ci
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-misc cpio libarchive-tools
+      - name: Test on a riscv64 kernel
+        run: .github/scripts/test-riscv64.sh
 
   build:
     needs: check
