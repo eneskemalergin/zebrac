@@ -94,6 +94,9 @@ const usage_rest =
     \\  so every command gets the same number of samples. Equal limits give
     \\  an exact count.
     \\
+    \\  With --prepare, one more command runs before every run, warmups
+    \\  included. It is not measured, but its time is part of the budget.
+    \\
     \\Options:
     \\  Sampling:
     \\    -d, --duration <ms>      time budget per command [5000]
@@ -101,6 +104,7 @@ const usage_rest =
     \\    -a, --max-samples <n>    maximum measured runs per command [10000]
     \\    -w, --warmup <n>         unmeasured runs before sampling [3]
     \\    --input <file>           standard input of every run
+    \\    --prepare <command>      run this before every run, unmeasured
     \\    -f, --allow-failures     keep runs that exit with an error, count
     \\                             them, and print the first one's stderr
     \\
@@ -148,6 +152,7 @@ const usage_rest =
     \\  zebrac --duration 2000 --warmup 5 './myapp --flag'
     \\  zebrac "'./build/my app'" "'./build/my app' --release"
     \\  zebrac --input data.txt 'gzip -c' 'zstd -c'
+    \\  zebrac --prepare 'rm -f out' './pack-old out' './pack-new out'
     \\  zebrac --json -- './myapp'
     \\  zebrac --quiet --json ./ci.json './myapp'
     \\
@@ -210,6 +215,8 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = "can overlap later samples" },
         .{ .haystack = usage_text, .needle = "every run reads the file from its start" },
         .{ .haystack = usage_text, .needle = "--input <file>" },
+        .{ .haystack = usage_text, .needle = "--prepare <command>" },
+        .{ .haystack = usage_text, .needle = "its time is part of the budget" },
         .{ .haystack = usage_text, .needle = "largest memory of one process, not their sum" },
         .{ .haystack = usage_text, .needle = "include children that the program waited for" },
         .{ .haystack = usage_text, .needle = "leaves the row out" },

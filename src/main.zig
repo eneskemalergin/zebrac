@@ -940,12 +940,7 @@ fn anyCommandHasMajorFaults(commands: []const Command) bool {
     return false;
 }
 
-fn appendCommandOperand(
-    arena: std.mem.Allocator,
-    commands: *std.ArrayList(Command),
-    raw_cmd: []const u8,
-    search_path: []const u8,
-) !void {
+fn parseCommand(arena: std.mem.Allocator, raw_cmd: []const u8, search_path: []const u8) !Command {
     var cmd_argv: std.ArrayList([]const u8) = .empty;
     argv_parse.parseCommandLine(arena, &cmd_argv, raw_cmd) catch |err| {
         std.debug.print("could not parse command '{s}': {s}\n", .{
@@ -955,14 +950,14 @@ fn appendCommandOperand(
         process.exit(1);
     };
     const argv = try cmd_argv.toOwnedSlice(arena);
-    try commands.append(arena, .{
+    return .{
         .raw_cmd = raw_cmd,
         .argv = argv,
         .program = try .prepare(arena, argv, search_path),
         .measurements = undefined,
         .sample_count = 0,
         .failed_sample_count = 0,
-    });
+    };
 }
 
 // --- Run notes ---
@@ -1004,6 +999,12 @@ const CommandBenchmarkConfig = struct {
     warmup: usize,
     launcher: *launch.Launcher,
     child_exit_notifier: ?*ChildExitNotifier,
+    preparation: ?*Preparation,
+};
+
+const Preparation = struct {
+    command: Command,
+    launcher: launch.Launcher,
 };
 
 const CommandRoundOrder = struct {
@@ -1347,6 +1348,29 @@ fn runWarmup(
     return term;
 }
 
+fn prepareRun(
+    io: Io,
+    config: CommandBenchmarkConfig,
+    commands: []const Command,
+    bar: ?*progress.ProgressBar,
+    stderr_w: *Io.Writer,
+) !void {
+    const preparation = config.preparation orelse return;
+    const command = &preparation.command;
+    if (runWarmup(io, &preparation.launcher, command, null, null)) |term| {
+        if (term == .exited and term.exited == 0) return;
+        if (bar) |b| b.clear() catch {};
+        switch (term) {
+            .exited => |code| std.debug.print("\nerror: --prepare '{s}' failed with exit code {d}\n", .{ command.raw_cmd, code }),
+            .signal => |signal| std.debug.print("\nerror: --prepare '{s}' terminated by signal {d}\n", .{ command.raw_cmd, @intFromEnum(signal) }),
+            .stopped, .unknown => std.debug.print("\nerror: --prepare '{s}' ended abnormally\n", .{command.raw_cmd}),
+        }
+        std.debug.print("hint: run it by itself to see why\n", .{});
+    } else |err| printCannotExecute(bar, command, err);
+    printCollectionNotesOnStop(stderr_w, commands);
+    return error.CliReported;
+}
+
 fn runOneWarmup(
     io: Io,
     command: *Command,
@@ -1354,6 +1378,7 @@ fn runOneWarmup(
     commands: []const Command,
     stderr_w: *Io.Writer,
 ) !void {
+    try prepareRun(io, config, commands, null, stderr_w);
     const stderr_capture: ?*StderrCaptureBuf = if (config.allow_failures)
         &command.stderr_capture.?
     else
@@ -1400,6 +1425,7 @@ fn collectOneMeasuredSample(
     bar: ?*progress.ProgressBar,
     stderr_w: *Io.Writer,
 ) !void {
+    try prepareRun(io, config, commands, bar, stderr_w);
     const perf_ioctl_skip_limit = perfIoctlSkipLimit(config.max_samples);
     const measured = measured: while (true) {
         const stderr_capture: ?*StderrCaptureBuf = if (config.allow_failures)
@@ -1738,6 +1764,7 @@ fn runMain(init: process.Init.Minimal) !void {
     var allow_failures = false;
     var json_path: ?[]const u8 = null;
     var input_path: ?[:0]const u8 = null;
+    var prepare_command: ?Command = null;
     var quiet = false;
     var export_samples = false;
     var requested_min_samples: ?u64 = null;
@@ -1750,7 +1777,7 @@ fn runMain(init: process.Init.Minimal) !void {
     while (arg_i < args.len) : (arg_i += 1) {
         const arg = args[arg_i];
         if (!parse_flags or !std.mem.startsWith(u8, arg, "-")) {
-            try appendCommandOperand(arena, &commands, arg, search_path);
+            try commands.append(arena, try parseCommand(arena, arg, search_path));
             continue;
         }
         if (std.mem.eql(u8, arg, "--")) {
@@ -1776,6 +1803,13 @@ fn runMain(init: process.Init.Minimal) !void {
                 process.exit(1);
             }
             input_path = args[arg_i];
+        } else if (std.mem.eql(u8, arg, "--prepare")) {
+            arg_i += 1;
+            if (arg_i >= args.len) {
+                std.debug.print("'{s}' requires a command.\n{s}", .{ arg, help.short_usage });
+                process.exit(1);
+            }
+            prepare_command = try parseCommand(arena, args[arg_i], search_path);
         } else if (std.mem.eql(u8, arg, "--color")) {
             arg_i += 1;
             if (arg_i >= args.len) {
@@ -1885,6 +1919,13 @@ fn runMain(init: process.Init.Minimal) !void {
         }
     }
     if (json_path != null) {
+        if (prepare_command) |command| {
+            if (firstCommandWithoutJsonText(&.{command}) != null) {
+                @branchHint(.cold);
+                std.debug.print("error: --json needs the --prepare command in UTF-8\n", .{});
+                process.exit(1);
+            }
+        }
         if (firstCommandWithoutJsonText(commands.items)) |command_index| {
             @branchHint(.cold);
             std.debug.print(
@@ -1992,6 +2033,12 @@ fn runMain(init: process.Init.Minimal) !void {
     defer launcher.deinit();
     launcher.input_path = if (input_path) |path| path.ptr else null;
 
+    var preparation: ?Preparation = null;
+    if (prepare_command) |command| {
+        preparation = .{ .command = command, .launcher = launcher };
+        preparation.?.launcher.input_path = "/dev/null";
+    }
+
     const bench_config = CommandBenchmarkConfig{
         .launcher = &launcher,
         .min_samples = min_samples,
@@ -2000,6 +2047,7 @@ fn runMain(init: process.Init.Minimal) !void {
         .allow_failures = allow_failures,
         .warmup = warmup,
         .child_exit_notifier = if (child_exit_notifier) |*notifier| notifier else null,
+        .preparation = if (preparation) |*p| p else null,
     };
 
     const stop_reason = try benchmarkCommands(
@@ -2084,6 +2132,7 @@ fn runMain(init: process.Init.Minimal) !void {
             .warmup = warmup,
             .allow_failures = allow_failures,
             .input = input_path,
+            .prepare = if (prepare_command) |command| command.raw_cmd else null,
             .samples_stopped_by = if (export_samples) stop_reason else null,
         };
         printJsonOutput(&file_writer.interface, commands.items, json_config) catch |err| {
@@ -2124,6 +2173,7 @@ const JsonRunConfig = struct {
     warmup: usize,
     allow_failures: bool,
     input: ?[]const u8 = null,
+    prepare: ?[]const u8 = null,
     samples_stopped_by: ?StopReason = null,
 };
 
@@ -2203,6 +2253,8 @@ fn writeJsonConfig(s: *std.json.Stringify, config: JsonRunConfig) !void {
     try s.write(config.allow_failures);
     try s.objectField("input");
     try s.write(config.input);
+    try s.objectField("prepare");
+    try s.write(config.prepare);
     try s.endObject();
 }
 
@@ -3438,6 +3490,7 @@ test "[unit] - [JSON v1]: keeps the exact schema, fields, and raw units" {
             warmup: usize,
             allow_failures: bool,
             input: ?[]const u8,
+            prepare: ?[]const u8,
         },
         results: []JsonResultV1,
     };
@@ -4330,6 +4383,40 @@ test "[integration] - [target start]: returns an error for a missing executable"
     var storage: [8]u8 = undefined;
     var capture: StderrCaptureBuf = .{ .storage = &storage };
     try std.testing.expectError(error.FileNotFound, runWarmup(io, &target.launcher, &missing, &capture, &notifier));
+}
+
+test "[integration] - [preparation]: ends before every run starts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environment: [:null]const ?[*:0]const u8 = &.{};
+    var launcher = try launch.Launcher.init(environment.ptr);
+    defer launcher.deinit();
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    var preparation: Preparation = .{
+        .command = try parseCommand(arena, try std.fmt.allocPrint(arena, "rm -f {s}", .{path}), "/usr/bin:/bin"),
+        .launcher = launcher,
+    };
+    const only_without_the_file = try std.fmt.allocPrint(arena, "sh -c 'set -C; : >{s}'", .{path});
+    var commands = [_]Command{try parseCommand(arena, only_without_the_file, "/usr/bin:/bin")};
+    const config: CommandBenchmarkConfig = .{
+        .min_samples = 1,
+        .max_samples = 1,
+        .group_budget_ns = 0,
+        .allow_failures = false,
+        .warmup = 3,
+        .launcher = &launcher,
+        .child_exit_notifier = null,
+        .preparation = &preparation,
+    };
+    var buffer: [64]u8 = undefined;
+    var stderr_w: Io.Writer = .fixed(&buffer);
+    for (0..config.warmup) |_| {
+        try runOneWarmup(std.testing.io, &commands[0], config, &commands, &stderr_w);
+        try tmp.dir.access(std.testing.io, "out", .{});
+    }
 }
 
 test "[failure] - [warmup wait]: kills the child when waiting fails" {

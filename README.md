@@ -93,6 +93,8 @@ zebrac waits only for the program it starts. Work that the program leaves in the
 
 All runs share zebrac's standard input, warmups included. The first run that reads it uses it up, and later runs see its end. For a program that reads its input, use `--input FILE`: zebrac opens the file anew for every run, before the time starts.
 
+`--prepare COMMAND` runs one more command before every run, warmups included, such as `rm -f out` for programs that write a file. It is not measured, but its time is part of the budget. If it fails, zebrac stops. It leaves the CPU caches cold, so a program of less than a millisecond gets a little slower. That is the same for every command, but compare saved times only when the preparation was the same.
+
 ## What it measures
 
 - `wall_time`: from just before zebrac starts the program until that program exits. Starting it is part of the time, a fraction of a millisecond that is the same for every command. It makes the change between two very short programs look smaller.
@@ -127,6 +129,9 @@ zebrac "'./build/my app'" "'./build/my app' --release"
 
 # programs that read standard input; every run gets the whole file
 zebrac --input data.txt 'gzip -c' 'zstd -c'
+
+# programs that write files; every run starts without them
+zebrac --prepare "sh -c 'rm -rf out && mkdir out'" './pack-old out' './pack-new out'
 
 # CI: no table, only JSON
 zebrac --quiet --json ./ci-results.json './myapp'
@@ -163,7 +168,7 @@ jq '.results[0].wall_time.mean' zebrac-results.json
 - The root has `schema_version`, `zebrac_version`, `config`, and `results`.
 - Each result has `command`, `argv`, `sample_count`, `failed_sample_count`, and the metrics in nanoseconds, bytes, and counts.
 - Each metric has `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, and `unit`.
-- `config` has the options of the run. `input` is the path given with `--input`, or `null`, and `max_samples_requested` is `null` unless the requested maximum was above the cap of 10,000.
+- `config` has the options of the run. `input` and `prepare` are the path and the command given with those options, or `null`, and `max_samples_requested` is `null` unless the requested maximum was above the cap of 10,000.
 - `ratios` in each result has `instructions_per_cycle` and `cache_misses_per_reference`. They divide the totals of all samples, and are `null` when there is nothing to divide by.
 - `compared_to_first` in each later result has the `change`, and the `low` and `high` end of its 95% range, for every metric. They are fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and the first result has only `null`.
 - JSON holds only UTF-8 text, so `--json` refuses a command with other bytes before anything runs.
