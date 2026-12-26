@@ -28,12 +28,16 @@ jobs:
           version: ${{ matrix.zig }}
       - name: CI
         run: zig build ${{ matrix.steps }} --summary all
-      - name: Measure on ARM
-        if: runner.arch == 'ARM64'
+      - name: Measure without and with CPU counters
         run: |
-          sudo sysctl kernel.perf_event_paranoid=2
           zig build
           zig-out/bin/zebrac -d 500 /bin/true "sleep 0.01"
+          sudo sysctl kernel.perf_event_paranoid=2
+          zig-out/bin/zebrac -d 500 --json=zebrac-results.json /bin/true "sleep 0.01"
+          jq -e '.results[0].wall_time.mean > 0' zebrac-results.json
+      - name: Count on ARM
+        if: runner.arch == 'ARM64'
+        run: jq -e '.results[0].instructions.mean > 0' zebrac-results.json
 
   riscv64:
     runs-on: ubuntu-24.04

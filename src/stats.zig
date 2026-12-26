@@ -79,8 +79,10 @@ pub fn summarize(values: []u64, unit: Measurement.Unit) Measurement {
     };
 }
 
-pub fn ratioOfTotals(above: Measurement, below: Measurement) ?f64 {
-    return if (below.mean > 0) above.mean / below.mean else null;
+pub fn ratioOfTotals(above: ?Measurement, below: ?Measurement) ?f64 {
+    const over = above orelse return null;
+    const under = below orelse return null;
+    return if (under.mean > 0) over.mean / under.mean else null;
 }
 
 // --- Change by round ---

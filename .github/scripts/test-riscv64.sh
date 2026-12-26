@@ -43,7 +43,7 @@ for test in /tests/*; do
     "$test" </dev/null 2>&1 || failed=1
 done
 echo "== zebrac itself"
-zebrac -d 500 /bin/true "sleep 0.01" 2>&1
+zebrac -d 500 /bin/true "sleep 0.01" 2>&1 || failed=1
 [ "$failed" = 0 ] && echo "riscv64 tests: all passed"
 poweroff -f
 EOF

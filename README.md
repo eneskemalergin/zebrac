@@ -74,7 +74,7 @@ Here `zstd` takes 87% less time than `gzip` and more than eight times the memory
 
 ## Quick start
 
-zebrac runs on Linux and needs CPU counters, which virtual machines often hide. The setting `kernel.perf_event_paranoid` must be 2 or lower. When a counter cannot be opened, zebrac says why before it runs anything.
+zebrac runs on Linux. The CPU counters need `kernel.perf_event_paranoid` at 2 or lower, and virtual machines and containers often hide them. Without some or all of them, zebrac says why and reports the rest.
 
 The [latest release](https://github.com/eneskemalergin/zebrac/releases/latest) has a ready-made static binary for each CPU type: `x86_64`, `aarch64`, `riscv64`, and `x86`. Download the archive for yours, unpack it, and run it. `SHA256SUMS` lists the checksums.
 
@@ -103,7 +103,7 @@ All runs share zebrac's standard input, warmups included. The first run that rea
 - `minor_faults` and `major_faults`: page faults without and with I/O, including those of children the program waited for. The table leaves `major_faults` out when every command has none. Starting a program adds about ten minor faults of zebrac's own. That number is the same for every command of one run, but can differ by one or two between runs, so compare fault counts within one run.
 - `cpu_cycles`, `instructions`, `cache_references`, `cache_misses`, and `branch_misses`: CPU counters for user-mode work, as `perf stat -e cycles:u` counts it. Time in the kernel is part of `wall_time` but not of `cpu_cycles`.
 
-Every run gets new counters, and zebrac refuses a count that does not cover the whole run. The two cache events are the CPU's generic ones. They usually count the last-level cache, but this differs between CPUs, so compare them only on the same machine.
+Every run gets new counters, and zebrac refuses a count that does not cover the whole run. The two cache events are the CPU's generic ones. They usually count the last-level cache, but this differs between CPUs, so compare them only on the same machine. Counting makes every run a fraction of a millisecond longer, so compare very short programs only between runs with the same counters.
 
 ## How it compares
 
@@ -170,6 +170,7 @@ jq '.results[0].wall_time.mean' zebrac-results.json
 - Each metric has `mean`, `std_dev`, `min`, `max`, `median`, `q1`, `q3`, `outlier_count`, `sample_count`, and `unit`.
 - `config` has the options of the run. `input` and `prepare` are the path and the command given with those options, or `null`, and `max_samples_requested` is `null` unless the requested maximum was above the cap of 10,000.
 - `ratios` in each result has `instructions_per_cycle` and `cache_misses_per_reference`. They divide the totals of all samples, and are `null` when there is nothing to divide by.
+- A counter that the machine does not offer is `null` wherever its values would be.
 - `compared_to_first` in each later result has the `change`, and the `low` and `high` end of its 95% range, for every metric. They are fractions: `0.02` is 2% more. A metric is `null` where the table shows `n/a`, and the first result has only `null`.
 - JSON holds only UTF-8 text, so `--json` refuses a command with other bytes before anything runs.
 

@@ -185,10 +185,18 @@ const PerfMeasurement = struct {
 const perf_measurements = [_]PerfMeasurement{
     .{ .name = "cpu_cycles", .config = PERF.COUNT.HW.CPU_CYCLES },
     .{ .name = "instructions", .config = PERF.COUNT.HW.INSTRUCTIONS },
-    .{ .name = "cache_references", .config = PERF.COUNT.HW.CACHE_REFERENCES },
     .{ .name = "cache_misses", .config = PERF.COUNT.HW.CACHE_MISSES },
     .{ .name = "branch_misses", .config = PERF.COUNT.HW.BRANCH_MISSES },
+    .{ .name = "cache_references", .config = PERF.COUNT.HW.CACHE_REFERENCES },
 };
+
+const Counters = std.StaticBitSet(perf_measurements.len);
+
+fn counterIndex(comptime field: []const u8) ?usize {
+    return for (perf_measurements, 0..) |measurement, i| {
+        if (std.mem.eql(u8, measurement.name, field)) break i;
+    } else null;
+}
 
 const Command = struct {
     raw_cmd: []const u8,
@@ -226,11 +234,11 @@ const Command = struct {
         peak_rss: Measurement,
         minor_faults: Measurement,
         major_faults: Measurement,
-        cpu_cycles: Measurement,
-        instructions: Measurement,
-        cache_references: Measurement,
-        cache_misses: Measurement,
-        branch_misses: Measurement,
+        cpu_cycles: ?Measurement,
+        instructions: ?Measurement,
+        cache_references: ?Measurement,
+        cache_misses: ?Measurement,
+        branch_misses: ?Measurement,
     };
 };
 
@@ -292,9 +300,7 @@ const TableLayout = struct {
         var change_buf: [64]u8 = undefined;
 
         inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
-            const m = @field(measurements, field);
-            const meta = measurementFieldMeta(field);
-            if (meta.hasRow(show_major_faults)) {
+            if (rowOf(measurements, field, show_major_faults)) |m| {
                 layout.name_w = @max(layout.name_w, row_indent + field.len);
                 layout.mean_w = @max(layout.mean_w, measureUnit(&unit_buf, m.mean, m.unit));
                 layout.std_w = @max(layout.std_w, measureUnit(&unit_buf, shownSpread(m), m.unit));
@@ -547,6 +553,10 @@ fn measurementFieldMeta(comptime field_name: []const u8) MeasurementFieldMeta {
     if (comptime std.mem.eql(u8, field_name, "cpu_time"))
         return .{ .unit = .nanoseconds, .row = .never };
     return .{ .unit = .count };
+}
+
+fn rowOf(m: Command.Measurements, comptime field: []const u8, show_major_faults: bool) ?Measurement {
+    return if (measurementFieldMeta(field).hasRow(show_major_faults)) @field(m, field) else null;
 }
 
 fn shownSpread(m: Measurement) f64 {
@@ -900,9 +910,7 @@ fn printResultsTable(
 ) !void {
     try TableLayout.printHeader(w, terminal, layout, with_change);
     inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
-        const m = @field(measurements, field);
-        const meta = measurementFieldMeta(field);
-        if (meta.hasRow(show_major_faults)) {
+        if (rowOf(measurements, field, show_major_faults)) |m| {
             const cell: ?ChangeCell = if (with_change)
                 .of(m, changes, field, all_commands_have_two_samples)
             else
@@ -912,11 +920,14 @@ fn printResultsTable(
     }
 }
 
-fn summarizeSamples(samples: []const Sample, values: []u64) Command.Measurements {
+fn summarizeSamples(samples: []const Sample, values: []u64, counters: Counters) Command.Measurements {
     var out: Command.Measurements = undefined;
     inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
         for (samples, values[0..samples.len]) |sample, *value| value.* = @field(sample, field);
-        @field(out, field) = stats.summarize(values[0..samples.len], measurementFieldMeta(field).unit);
+        const summary = stats.summarize(values[0..samples.len], measurementFieldMeta(field).unit);
+        if (comptime counterIndex(field)) |i| {
+            @field(out, field) = if (counters.isSet(i)) summary else null;
+        } else @field(out, field) = summary;
     }
     return out;
 }
@@ -967,7 +978,8 @@ const outlier_note_min_metrics: u32 = 2;
 fn measurementsTriggerOutlierNote(m: Command.Measurements) bool {
     var count: u32 = 0;
     inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
-        if (measurementFieldMeta(field).row != .never and @field(m, field).hasManyOutliers()) {
+        const row = rowOf(m, field, true);
+        if (row != null and row.?.hasManyOutliers()) {
             count += 1;
             if (count >= outlier_note_min_metrics) return true;
         }
@@ -1000,6 +1012,7 @@ const CommandBenchmarkConfig = struct {
     launcher: *launch.Launcher,
     child_exit_notifier: ?*ChildExitNotifier,
     preparation: ?*Preparation,
+    counters: Counters,
 };
 
 const Preparation = struct {
@@ -1248,12 +1261,15 @@ fn finishSampleMeasurement(
     duration: Io.Duration,
     usage: process.Child.ResourceUsageStatistics,
     perf_fds: *const [perf_measurements.len]fd_t,
+    counters: Counters,
 ) SampleMeasurementResult {
-    disablePerfGroupAfterSample(perf_fds[0]) catch |err| {
-        return .{ .failure = .{ .perf_disable = err } };
-    };
+    if (counters.findFirstSet()) |leader| {
+        disablePerfGroupAfterSample(perf_fds[leader]) catch |err| {
+            return .{ .failure = .{ .perf_disable = err } };
+        };
+    }
 
-    const perf_result = readSamplePerfCounters(perf_fds);
+    const perf_result = readSamplePerfCounters(perf_fds, counters);
     const perf_values = switch (perf_result) {
         .values => |values| values,
         .failure => |failure| return .{ .failure = .{ .perf_read = failure } },
@@ -1262,18 +1278,20 @@ fn finishSampleMeasurement(
     const resource_usage = sampleResourceUsage(usage) catch {
         return .{ .failure = .missing_resource_usage };
     };
-    return .{ .sample = .{
+    var sample: Sample = .{
         .wall_time = @intCast(duration.toNanoseconds()),
         .cpu_time = resource_usage.cpu_time,
         .peak_rss = resource_usage.peak_rss,
         .minor_faults = resource_usage.minor_faults,
         .major_faults = resource_usage.major_faults,
-        .cpu_cycles = perf_values[0],
-        .instructions = perf_values[1],
-        .cache_references = perf_values[2],
-        .cache_misses = perf_values[3],
-        .branch_misses = perf_values[4],
-    } };
+        .cpu_cycles = undefined,
+        .instructions = undefined,
+        .cache_references = undefined,
+        .cache_misses = undefined,
+        .branch_misses = undefined,
+    };
+    inline for (perf_measurements, perf_values) |measurement, value| @field(sample, measurement.name) = value;
+    return .{ .sample = sample };
 }
 
 fn runMeasuredSample(
@@ -1282,13 +1300,14 @@ fn runMeasuredSample(
     command: *const Command,
     stderr_capture: ?*StderrCaptureBuf,
     child_exit_notifier: ?*ChildExitNotifier,
+    counters: Counters,
     bar: ?*progress.ProgressBar,
 ) !MeasuredSample {
     var perf_fds: [perf_measurements.len]fd_t = @splat(-1);
-    try openPerfGroup(io, &perf_fds);
+    try openPerfGroup(io, &perf_fds, counters);
     defer closePerfFds(&perf_fds);
 
-    try resetPerfGroupBeforeSample(perf_fds[0]);
+    if (counters.findFirstSet()) |leader| try resetPerfGroupBeforeSample(perf_fds[leader]);
 
     if (stderr_capture) |capture_buf| capture_buf.reset();
     if (child_exit_notifier) |notifier|
@@ -1318,7 +1337,7 @@ fn runMeasuredSample(
     }
 
     return .{
-        .measurement = finishSampleMeasurement(target.duration, child.resource_usage_statistics, &perf_fds),
+        .measurement = finishSampleMeasurement(target.duration, child.resource_usage_statistics, &perf_fds, counters),
         .term = target.term,
     };
 }
@@ -1438,6 +1457,7 @@ fn collectOneMeasuredSample(
             command,
             stderr_capture,
             config.child_exit_notifier,
+            config.counters,
             bar,
         ) catch |err| switch (err) {
             error.BadLeaderFd, error.DisableBeforeSpawnFailed, error.ResetFailed => {
@@ -1580,8 +1600,6 @@ fn benchmarkCommands(
     bar: ?*progress.ProgressBar,
     stderr_w: *Io.Writer,
 ) !StopReason {
-    checkPerfCounters(io) catch return error.CliReported;
-
     const command_count = commands.len;
     for (0..config.warmup) |warmup_round| {
         const rounds_before_measurement = config.warmup - warmup_round;
@@ -1951,6 +1969,8 @@ fn runMain(init: process.Init.Minimal) !void {
         }));
     }
 
+    const counters = findCounters(io, stderr_w) catch return error.CliReported;
+
     const stderr_is_tty = Io.File.stderr().isTty(io) catch false;
     const no_color_env = init.environ.getPosix("NO_COLOR") != null;
     const clicolor_force_env = init.environ.getPosix("CLICOLOR_FORCE") != null;
@@ -2048,6 +2068,7 @@ fn runMain(init: process.Init.Minimal) !void {
         .warmup = warmup,
         .child_exit_notifier = if (child_exit_notifier) |*notifier| notifier else null,
         .preparation = if (preparation) |*p| p else null,
+        .counters = counters,
     };
 
     const stop_reason = try benchmarkCommands(
@@ -2065,7 +2086,7 @@ fn runMain(init: process.Init.Minimal) !void {
     const log_ratios = try arena.alloc(f64, first.len);
     for (commands.items, 0..) |*command, i| {
         const samples = command.samples[0..first.len];
-        command.measurements = summarizeSamples(samples, values);
+        command.measurements = summarizeSamples(samples, values, counters);
         if (i > 0) command.changes = changesByRound(first, samples, log_ratios);
     }
 
@@ -2227,7 +2248,7 @@ fn printJsonOutput(w: *Io.Writer, commands: []Command, config: JsonRunConfig) !v
         try writeJsonChanges(&s, cmd.changes);
         if (config.samples_stopped_by != null) {
             try s.objectField("samples");
-            try writeJsonSamples(&s, cmd.samples[0..cmd.sample_count], commands.len, command_index);
+            try writeJsonSamples(&s, cmd, commands.len, command_index);
         }
         try s.endObject();
     }
@@ -2288,10 +2309,11 @@ fn writeJsonChanges(s: *std.json.Stringify, changes: ?Command.Changes) !void {
 
 fn writeJsonSamples(
     s: *std.json.Stringify,
-    samples: []const Sample,
+    command: Command,
     command_count: usize,
     command_index: usize,
 ) !void {
+    const samples = command.samples[0..command.sample_count];
     const whitespace = s.options.whitespace;
     defer s.options.whitespace = whitespace;
     try s.beginObject();
@@ -2307,16 +2329,20 @@ fn writeJsonSamples(
     inline for (fields) |name| {
         s.options.whitespace = whitespace;
         try s.objectField(name);
-        try s.beginArray();
-        s.options.whitespace = .minified;
-        for (samples) |sample| try s.write(@field(sample, name));
-        try s.endArray();
+        const measured = if (comptime counterIndex(name) != null) @field(command.measurements, name) != null else true;
+        if (measured) {
+            try s.beginArray();
+            s.options.whitespace = .minified;
+            for (samples) |sample| try s.write(@field(sample, name));
+            try s.endArray();
+        } else try s.write(null);
     }
     s.options.whitespace = whitespace;
     try s.endObject();
 }
 
-fn writeJsonMeasurement(s: *std.json.Stringify, m: Measurement) !void {
+fn writeJsonMeasurement(s: *std.json.Stringify, measurement: ?Measurement) !void {
+    const m = measurement orelse return s.write(null);
     try s.beginObject();
     const fields = .{ "mean", "std_dev", "min", "max", "median", "q1", "q3", "outlier_count", "sample_count" };
     inline for (fields) |name| {
@@ -2815,7 +2841,7 @@ fn writePerfReadFailure(w: *Io.Writer, failure: PerfReadFailure) !void {
         },
         .schedule => |timing| if (timing.time_running == 0) {
             try w.print(
-                "\nerror: perf counter '{s}' never ran; the five counters may not fit on this CPU or another perf tool may be using them\n",
+                "\nerror: perf counter '{s}' never ran; the counters may not all fit on this CPU, or another perf tool may be using them\n",
                 .{counter_name},
             );
         } else {
@@ -2849,37 +2875,27 @@ fn printSampleMeasurementFailure(failure: SampleMeasurementFailure) void {
     }
 }
 
-fn writePerfOpenFailure(
-    w: *Io.Writer,
-    failure: PerfGroupOpenFailure,
-    paranoid_level: ?i32,
-) !void {
-    try w.print("\nerror: cannot open perf counter '{s}': ", .{perf_measurements[failure.counter_index].name});
-    switch (failure.errno) {
-        .ACCES, .PERM => {
-            try w.writeAll("permission denied\nhint: ");
-            const level = paranoid_level orelse return w.print(
-                "zebrac needs kernel.perf_event_paranoid at {d} or lower; a container or security policy can also block perf_event_open\n",
-                .{perf_paranoid_limit},
-            );
-            if (level > perf_paranoid_limit) return w.print(
-                "kernel.perf_event_paranoid is {d}, and zebrac needs {d} or lower: sudo sysctl kernel.perf_event_paranoid={d}\n",
-                .{ level, perf_paranoid_limit, perf_paranoid_limit },
-            );
-            try w.print(
-                "kernel.perf_event_paranoid is {d}, which is low enough; a container or security policy may block perf_event_open\n",
-                .{level},
-            );
-        },
-        .NOENT, .NODEV, .OPNOTSUPP => try w.writeAll("counter not supported on this CPU; virtual machines often hide CPU counters\n"),
-        .INVAL => try w.writeAll("the kernel refused it; this CPU may not support it, or not all five counters together\n"),
-        .NOSYS => try w.writeAll("this kernel has no perf_event_open\n"),
-        .BUSY => try w.writeAll("PMU is in exclusive use by another process\n"),
-        .MFILE => try w.writeAll("the process has too many open files\n"),
-        .NFILE => try w.writeAll("the system has too many open files\n"),
-        .NOMEM => try w.writeAll("the kernel has no memory left for it\n"),
-        else => |errno| try w.print("unexpected kernel error {t}\n", .{errno}),
-    }
+fn perfOpenReason(errno: std.os.linux.E) []const u8 {
+    return switch (errno) {
+        .ACCES, .PERM => "permission denied",
+        .NOENT, .NODEV, .OPNOTSUPP => "not supported on this CPU; virtual machines often hide them",
+        .INVAL => "refused by the kernel; this CPU may not offer them, or not all at once",
+        .NOSYS => "this kernel has no perf_event_open",
+        .BUSY => "in exclusive use by another process",
+        .MFILE => "the process has too many open files",
+        .NFILE => "the system has too many open files",
+        .NOMEM => "the kernel has no memory left for them",
+        else => std.enums.tagName(std.os.linux.E, errno) orelse "unknown kernel error",
+    };
+}
+
+fn permissionHint(buf: *[160]u8, paranoid_level: ?i32) []const u8 {
+    const level = paranoid_level orelse
+        return "they need kernel.perf_event_paranoid at 2 or lower, and a container or security policy can block them";
+    return (if (level > perf_paranoid_limit)
+        std.fmt.bufPrint(buf, "kernel.perf_event_paranoid is {d}, and they need {d} or lower: sudo sysctl kernel.perf_event_paranoid={d}", .{ level, perf_paranoid_limit, perf_paranoid_limit })
+    else
+        std.fmt.bufPrint(buf, "kernel.perf_event_paranoid is {d}, which is low enough; a container or security policy may block them", .{level})) catch unreachable;
 }
 
 fn readPerfParanoidLevel(io: Io) ?i32 {
@@ -2927,35 +2943,101 @@ fn openPerfEvent(
 
 fn openPerfGroupWith(
     fds: *[perf_measurements.len]fd_t,
+    counters: Counters,
     context: anytype,
     comptime open_fn: anytype,
 ) ?PerfGroupOpenFailure {
+    var leader: fd_t = -1;
     for (perf_measurements, fds, 0..) |measurement, *perf_fd, i| {
-        var attr = perfEventAttrForGroupMember(measurement.config, i == 0);
-        const rc = open_fn(context, &attr, fds[0]);
+        if (!counters.isSet(i)) continue;
+        var attr = perfEventAttrForGroupMember(measurement.config, leader == -1);
+        const rc = open_fn(context, &attr, leader);
         const errno = std.os.linux.errno(rc);
         if (errno != .SUCCESS) {
             closePerfFds(fds);
             return .{ .counter_index = i, .errno = errno };
         }
         perf_fd.* = @intCast(rc);
+        if (leader == -1) leader = perf_fd.*;
     }
     return null;
 }
 
-fn openPerfGroup(io: Io, fds: *[perf_measurements.len]fd_t) error{PerfOpenFailed}!void {
-    const failure = openPerfGroupWith(fds, {}, openPerfEvent) orelse return;
-    var buf: [512]u8 = undefined;
-    var text = Io.Writer.fixed(&buf);
-    writePerfOpenFailure(&text, failure, readPerfParanoidLevel(io)) catch {};
-    std.debug.print("{s}", .{text.buffered()});
+fn openPerfGroup(io: Io, fds: *[perf_measurements.len]fd_t, counters: Counters) error{PerfOpenFailed}!void {
+    const failure = openPerfGroupWith(fds, counters, {}, openPerfEvent) orelse return;
+    return reportPerfOpenFailure(io, failure);
+}
+
+fn reportPerfOpenFailure(io: Io, failure: PerfGroupOpenFailure) error{PerfOpenFailed} {
+    const name = perf_measurements[failure.counter_index].name;
+    std.debug.print("\nerror: cannot open perf counter '{s}': {s}\n", .{ name, perfOpenReason(failure.errno) });
+    if (isDenied(failure.errno)) {
+        var buf: [160]u8 = undefined;
+        std.debug.print("hint: {s}\n", .{permissionHint(&buf, readPerfParanoidLevel(io))});
+    }
     return error.PerfOpenFailed;
 }
 
-fn checkPerfCounters(io: Io) error{PerfOpenFailed}!void {
-    var perf_fds: [perf_measurements.len]fd_t = @splat(-1);
-    try openPerfGroup(io, &perf_fds);
-    closePerfFds(&perf_fds);
+const FoundCounters = struct {
+    counters: Counters = .empty,
+    refusal: ?PerfGroupOpenFailure = null,
+};
+
+fn findCountersWith(context: anytype, comptime open_fn: anytype) union(enum) { found: FoundCounters, failure: PerfGroupOpenFailure } {
+    var found: FoundCounters = .{};
+    for (0..perf_measurements.len) |i| {
+        var fds: [perf_measurements.len]fd_t = @splat(-1);
+        defer closePerfFds(&fds);
+        var group = found.counters;
+        group.set(i);
+        if (openPerfGroupWith(&fds, group, context, open_fn)) |refusal| {
+            if (!isLastingRefusal(refusal.errno)) return .{ .failure = refusal };
+            if (found.refusal == null) found.refusal = refusal;
+        } else found.counters = group;
+    }
+    return .{ .found = found };
+}
+
+fn isDenied(errno: std.os.linux.E) bool {
+    return errno == .ACCES or errno == .PERM;
+}
+
+fn isLastingRefusal(errno: std.os.linux.E) bool {
+    return switch (errno) {
+        .ACCES, .PERM, .NOENT, .NODEV, .OPNOTSUPP, .INVAL, .NOSYS => true,
+        else => false,
+    };
+}
+
+fn findCounters(io: Io, stderr_w: *Io.Writer) error{PerfOpenFailed}!Counters {
+    switch (findCountersWith({}, openPerfEvent)) {
+        .failure => |failure| return reportPerfOpenFailure(io, failure),
+        .found => |found| {
+            const refusal = found.refusal orelse return found.counters;
+            writeMissingCounters(stderr_w, found.counters, refusal.errno, readPerfParanoidLevel(io)) catch {};
+            return found.counters;
+        },
+    }
+}
+
+fn writeMissingCounters(w: *Io.Writer, counters: Counters, errno: std.os.linux.E, paranoid_level: ?i32) !void {
+    var buf: [160]u8 = undefined;
+    var line = Io.Writer.fixed(&buf);
+    if (counters.count() == 0) {
+        try line.writeAll("no CPU counters");
+    } else {
+        try line.writeAll("without");
+        var separator: []const u8 = " ";
+        for (perf_measurements, 0..) |measurement, i| {
+            if (counters.isSet(i)) continue;
+            try line.print("{s}{s}", .{ separator, measurement.name });
+            separator = ", ";
+        }
+    }
+    try line.print(": {s}", .{perfOpenReason(errno)});
+    var hint_buf: [160]u8 = undefined;
+    const lines = [_][]const u8{ line.buffered(), permissionHint(&hint_buf, paranoid_level) };
+    try help.printRunNotes(w, lines[0..if (isDenied(errno)) 2 else 1]);
 }
 
 const PerfReadResult = union(enum) {
@@ -2963,9 +3045,10 @@ const PerfReadResult = union(enum) {
     failure: PerfReadFailure,
 };
 
-fn readSamplePerfCounters(fds: *const [perf_measurements.len]fd_t) PerfReadResult {
-    var values: [perf_measurements.len]u64 = undefined;
-    for (0..perf_measurements.len) |i| {
+fn readSamplePerfCounters(fds: *const [perf_measurements.len]fd_t, counters: Counters) PerfReadResult {
+    var values: [perf_measurements.len]u64 = @splat(0);
+    var set = counters.iterator(.{});
+    while (set.next()) |i| {
         const result = readPerfFd(fds[i]) catch |err| {
             return .{ .failure = .{
                 .counter_index = i,
@@ -4027,7 +4110,7 @@ test "[unit] - [perf counters]: validates setup, reads, and schedule times" {
     try std.testing.expectError(error.ShortPerfRead, readPerfFd(pipefd[0]));
     var short_fds: [perf_measurements.len]fd_t = @splat(-1);
     short_fds[0] = pipefd[0];
-    switch (readSamplePerfCounters(&short_fds)) {
+    switch (readSamplePerfCounters(&short_fds, .full)) {
         .failure => |failure| {
             try std.testing.expectEqual(@as(usize, 0), failure.counter_index);
             switch (failure.reason) {
@@ -4079,7 +4162,7 @@ test "[unit] - [perf counters]: validates setup, reads, and schedule times" {
     );
     var schedule_fds: [perf_measurements.len]fd_t = @splat(-1);
     schedule_fds[0] = value_pipe[0];
-    switch (readSamplePerfCounters(&schedule_fds)) {
+    switch (readSamplePerfCounters(&schedule_fds, .full)) {
         .failure => |failure| {
             try std.testing.expectEqual(@as(usize, 0), failure.counter_index);
             switch (failure.reason) {
@@ -4146,6 +4229,7 @@ test "[failure] - [measured sample decision]: target result wins over a perf-dis
         .fromNanoseconds(1),
         .{},
         &fds,
+        .full,
     );
     switch (perf_disable_failure) {
         .failure => |failure| switch (failure) {
@@ -4225,33 +4309,92 @@ fn kernelErrorForTest(errno: std.os.linux.E) usize {
     return @bitCast(-@as(isize, @intFromEnum(errno)));
 }
 
-test "[failure] - [perf group open]: gives every kernel answer its own exact message" {
-    const denied = "permission denied\nhint: ";
-    const unsupported = "counter not supported on this CPU; virtual machines often hide CPU counters\n";
-    const cases = [_]struct { errno: std.os.linux.E, level: ?i32 = 2, want: []const u8 }{
-        .{ .errno = .ACCES, .level = 4, .want = denied ++ "kernel.perf_event_paranoid is 4, and zebrac needs 2 or lower: sudo sysctl kernel.perf_event_paranoid=2\n" },
-        .{ .errno = .PERM, .level = 3, .want = denied ++ "kernel.perf_event_paranoid is 3, and zebrac needs 2 or lower: sudo sysctl kernel.perf_event_paranoid=2\n" },
-        .{ .errno = .ACCES, .level = 2, .want = denied ++ "kernel.perf_event_paranoid is 2, which is low enough; a container or security policy may block perf_event_open\n" },
-        .{ .errno = .PERM, .level = -1, .want = denied ++ "kernel.perf_event_paranoid is -1, which is low enough; a container or security policy may block perf_event_open\n" },
-        .{ .errno = .ACCES, .level = null, .want = denied ++ "zebrac needs kernel.perf_event_paranoid at 2 or lower; a container or security policy can also block perf_event_open\n" },
-        .{ .errno = .NOENT, .want = unsupported },
-        .{ .errno = .NODEV, .want = unsupported },
-        .{ .errno = .OPNOTSUPP, .want = unsupported },
-        .{ .errno = .INVAL, .want = "the kernel refused it; this CPU may not support it, or not all five counters together\n" },
-        .{ .errno = .NOSYS, .want = "this kernel has no perf_event_open\n" },
-        .{ .errno = .BUSY, .want = "PMU is in exclusive use by another process\n" },
-        .{ .errno = .MFILE, .want = "the process has too many open files\n" },
-        .{ .errno = .NFILE, .want = "the system has too many open files\n" },
-        .{ .errno = .NOMEM, .want = "the kernel has no memory left for it\n" },
-        .{ .errno = .NOSPC, .want = "unexpected kernel error NOSPC\n" },
+test "[failure] - [missing counters]: names what is missing, why, and what helps" {
+    var some: Counters = .full;
+    some.unset(perf_measurements.len - 1);
+    const blocked = "which is low enough; a container or security policy may block them\n";
+    const cases = [_]struct { counters: Counters = .empty, errno: std.os.linux.E, level: ?i32 = 2, want: []const u8 }{
+        .{ .errno = .ACCES, .level = 4, .want = "no CPU counters: permission denied\n  kernel.perf_event_paranoid is 4, and they need 2 or lower: sudo sysctl kernel.perf_event_paranoid=2\n" },
+        .{ .errno = .PERM, .level = 2, .want = "no CPU counters: permission denied\n  kernel.perf_event_paranoid is 2, " ++ blocked },
+        .{ .errno = .ACCES, .level = std.math.minInt(i32), .want = "no CPU counters: permission denied\n  kernel.perf_event_paranoid is -2147483648, " ++ blocked },
+        .{ .errno = .ACCES, .level = null, .want = "no CPU counters: permission denied\n  they need kernel.perf_event_paranoid at 2 or lower, and a container or security policy can block them\n" },
+        .{ .errno = .NOENT, .want = "no CPU counters: not supported on this CPU; virtual machines often hide them\n" },
+        .{ .errno = .NOSYS, .want = "no CPU counters: this kernel has no perf_event_open\n" },
+        .{ .counters = some, .errno = .INVAL, .want = "without cache_references: refused by the kernel; this CPU may not offer them, or not all at once\n" },
+        .{ .counters = .{ .mask = 1 }, .errno = .INVAL, .want = "without instructions, cache_misses, branch_misses, cache_references: refused by the kernel; this CPU may not offer them, or not all at once\n" },
     };
     for (cases) |c| {
         var buf: [512]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
-        try writePerfOpenFailure(&w, .{ .counter_index = 3, .errno = c.errno }, c.level);
-        const start = "\nerror: cannot open perf counter 'cache_misses': ";
-        try std.testing.expectStringStartsWith(w.buffered(), start);
-        try std.testing.expectEqualStrings(c.want, w.buffered()[start.len..]);
+        try writeMissingCounters(&w, c.counters, c.errno, c.level);
+        try std.testing.expectStringStartsWith(w.buffered(), "note:\n  ");
+        try std.testing.expectEqualStrings(c.want, w.buffered()["note:\n  ".len..]);
+    }
+}
+
+const FakeCountersForTest = struct {
+    refusals: [perf_measurements.len]std.os.linux.E = @splat(.SUCCESS),
+    room: usize = perf_measurements.len,
+    group: usize = 0,
+
+    fn open(self: *FakeCountersForTest, attr: *std.os.linux.perf_event_attr, group_fd: fd_t) usize {
+        std.debug.assert(attr.flags.disabled == (group_fd == -1));
+        if (group_fd == -1) self.group = 0;
+        const refusal = for (perf_measurements, self.refusals) |measurement, refusal| {
+            if (@intFromEnum(measurement.config) == attr.config) break refusal;
+        } else unreachable;
+        if (refusal != .SUCCESS) return kernelErrorForTest(refusal);
+        if (self.group == self.room) return kernelErrorForTest(.INVAL);
+        self.group += 1;
+        return std.os.linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
+    }
+};
+
+test "[edge] - [missing counters]: keeps the most useful ones that fit, and stops for a passing problem" {
+    const ok: std.os.linux.E = .SUCCESS;
+    const cases = [_]struct { fake: FakeCountersForTest, names: []const []const u8, refusal: ?std.os.linux.E }{
+        .{ .fake = .{}, .names = &.{ "cpu_cycles", "instructions", "cache_misses", "branch_misses", "cache_references" }, .refusal = null },
+        .{ .fake = .{ .room = 3 }, .names = &.{ "cpu_cycles", "instructions", "cache_misses" }, .refusal = .INVAL },
+        .{ .fake = .{ .refusals = .{ .NOENT, ok, ok, ok, ok }, .room = 2 }, .names = &.{ "instructions", "cache_misses" }, .refusal = .NOENT },
+        .{ .fake = .{ .refusals = .{ ok, ok, .OPNOTSUPP, ok, ok } }, .names = &.{ "cpu_cycles", "instructions", "branch_misses", "cache_references" }, .refusal = .OPNOTSUPP },
+        .{ .fake = .{ .refusals = @splat(.ACCES) }, .names = &.{}, .refusal = .ACCES },
+    };
+    for (cases) |c| {
+        var fake = c.fake;
+        const found = findCountersWith(&fake, FakeCountersForTest.open).found;
+        try std.testing.expectEqual(c.refusal, if (found.refusal) |refusal| refusal.errno else null);
+        try std.testing.expectEqual(c.names.len, found.counters.count());
+        var fds: [perf_measurements.len]fd_t = @splat(-1);
+        defer closePerfFds(&fds);
+        try std.testing.expectEqual(@as(?PerfGroupOpenFailure, null), openPerfGroupWith(&fds, found.counters, &fake, FakeCountersForTest.open));
+        for (perf_measurements, fds, 0..) |measurement, fd, i| {
+            const wanted = for (c.names) |name| {
+                if (std.mem.eql(u8, name, measurement.name)) break true;
+            } else false;
+            try std.testing.expectEqual(wanted, found.counters.isSet(i));
+            try std.testing.expectEqual(wanted, fd != -1);
+        }
+    }
+    var busy: FakeCountersForTest = .{ .refusals = .{ ok, .INVAL, .MFILE, ok, ok } };
+    const failure = findCountersWith(&busy, FakeCountersForTest.open).failure;
+    try std.testing.expectEqual(std.os.linux.E.MFILE, failure.errno);
+    try std.testing.expectEqualStrings("cache_misses", perf_measurements[failure.counter_index].name);
+}
+
+test "[integration] - [missing counters]: a sample without counters keeps its time, memory, and faults" {
+    var target: TargetForTest = try .init();
+    defer target.deinit();
+    const command = try target.command(&.{"true"});
+    const measured = try runMeasuredSample(std.testing.io, &target.launcher, &command, null, null, .empty, null);
+    const samples = [_]Sample{measured.measurement.sample};
+    try std.testing.expectEqual(MeasuredSampleDecision.accepted, decideMeasuredSample(measured.term, false, measured.measurement));
+    var values: [1]u64 = undefined;
+    const m = summarizeSamples(&samples, &values, .empty);
+    try std.testing.expect(m.wall_time.min > 0 and m.minor_faults.min > 0);
+    try std.testing.expect(!measurementsTriggerOutlierNote(m));
+    inline for (perf_measurements) |counter| {
+        try std.testing.expectEqual(@as(?Measurement, null), @field(m, counter.name));
+        try std.testing.expectEqual(@as(?Measurement, null), rowOf(m, counter.name, true));
     }
 }
 
@@ -4259,7 +4402,7 @@ test "[failure] - [perf counters]: names a counter that ran in part, never ran, 
     const cases = [_]struct { reason: @FieldType(PerfReadFailure, "reason"), want: []const u8 }{
         .{
             .reason = .{ .schedule = .{ .time_enabled = 900, .time_running = 0 } },
-            .want = "\nerror: perf counter 'instructions' never ran; the five counters may not fit on this CPU or another perf tool may be using them\n",
+            .want = "\nerror: perf counter 'instructions' never ran; the counters may not all fit on this CPU, or another perf tool may be using them\n",
         },
         .{
             .reason = .{ .schedule = .{ .time_enabled = std.math.maxInt(u64), .time_running = std.math.maxInt(u64) - 1 } },
@@ -4320,7 +4463,7 @@ test "[failure] - [perf group open]: closes earlier file descriptors after a lat
 
     var perf_fds: [perf_measurements.len]fd_t = @splat(-1);
     defer closePerfFds(&perf_fds);
-    const failure = openPerfGroupWith(&perf_fds, &fake, @TypeOf(fake).open).?;
+    const failure = openPerfGroupWith(&perf_fds, .full, &fake, @TypeOf(fake).open).?;
 
     try std.testing.expectEqual(@as(usize, 2), failure.counter_index);
     try std.testing.expectEqual(std.os.linux.E.NOENT, failure.errno);
@@ -4410,6 +4553,7 @@ test "[integration] - [preparation]: ends before every run starts" {
         .launcher = &launcher,
         .child_exit_notifier = null,
         .preparation = &preparation,
+        .counters = .empty,
     };
     var buffer: [64]u8 = undefined;
     var stderr_w: Io.Writer = .fixed(&buffer);
@@ -4619,13 +4763,13 @@ test "[unit] - [command summary]: covers every measurement field" {
         .{ .wall_time = 200, .peak_rss = 2000, .minor_faults = 30, .major_faults = 2, .cpu_cycles = 60, .instructions = 50, .cache_references = 35, .cache_misses = 25, .branch_misses = 6 },
     };
     var values: [2]u64 = undefined;
-    const m = summarizeSamples(&samples, &values);
+    const m = summarizeSamples(&samples, &values, .full);
 
     try std.testing.expectEqual(@as(u64, 20), m.minor_faults.median);
     try std.testing.expectEqual(@as(u64, 2), m.major_faults.max);
     try std.testing.expectEqual(Measurement.Unit.nanoseconds, m.wall_time.unit);
     try std.testing.expectEqual(Measurement.Unit.bytes, m.peak_rss.unit);
-    try std.testing.expectEqual(Measurement.Unit.count, m.cpu_cycles.unit);
+    try std.testing.expectEqual(Measurement.Unit.count, m.cpu_cycles.?.unit);
 }
 
 test "[unit] - [change cell]: shows a signed change, its range, and what is unavailable" {
@@ -5208,8 +5352,8 @@ fn reportCommandsForTest(name: []const u8, storage: *[3]Command) ![]Command {
     for (commands[1..]) |*command| {
         command.changes = .{};
         inline for (comptime std.meta.fieldNames(Command.Changes)) |field| {
-            const before = @field(commands[0].measurements, field).mean;
-            const after = @field(command.measurements, field).mean;
+            const before = @as(?Measurement, @field(commands[0].measurements, field)).?.mean;
+            const after = @as(?Measurement, @field(command.measurements, field)).?.mean;
             if (before > 0 and after > 0) {
                 const center = after / before - 1;
                 @field(command.changes.?, field) = .{
@@ -5257,7 +5401,7 @@ fn reportSummariesForTest(name: []const u8, storage: *[3]Command) ![]Command {
     storage.* = .{ reportCommandForTest(.a, count), reportCommandForTest(.b, count), undefined };
     for (storage[0..2]) |*command| {
         inline for (comptime std.meta.fieldNames(Command.Measurements)) |field| {
-            const measurement = &@field(command.measurements, field);
+            var measurement = @as(?Measurement, @field(command.measurements, field)).?;
             measurement.outlier_count = 0;
             if (count == 1) {
                 measurement.mean = @floatFromInt(measurement.min);
@@ -5267,6 +5411,7 @@ fn reportSummariesForTest(name: []const u8, storage: *[3]Command) ![]Command {
                 measurement.median = measurement.min;
                 measurement.q3 = measurement.min;
             }
+            @field(command.measurements, field) = measurement;
         }
     }
     if (count == 1) storage[1].failed_sample_count = 1;
@@ -5388,6 +5533,56 @@ test "[regression] - [report output]: prints four complete reports" {
         const terminal = Io.Terminal{ .writer = &writer, .mode = .no_color };
         try printCommandResults(&writer, terminal, commands);
         try std.testing.expectEqualStrings(case[1], writer.buffered());
+    }
+}
+
+test "[unit] - [missing counters]: the table leaves their rows out, and the JSON has null" {
+    var storage: [3]Command = undefined;
+    const commands = try reportCommandsForTest("ab", &storage);
+    var samples: [2]Sample = @splat(sampleWith("instructions", 5));
+    for (commands) |*command| {
+        command.sample_count = 2;
+        command.samples = &samples;
+        command.failed_sample_count = 0;
+        inline for (perf_measurements) |counter| {
+            if (comptime !std.mem.eql(u8, counter.name, "instructions")) @field(command.measurements, counter.name) = null;
+        }
+    }
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    try printCommandResults(&writer, .{ .writer = &writer, .mode = .no_color }, commands[0..1]);
+    try std.testing.expectEqualStrings(
+        \\Benchmark 1 (2 runs): demo --mode alpha
+        \\  measurement     mean ± σ          min … max     outliers
+        \\  wall_time      659µs ± 27.8µs   638µs … 719µs     1 (1%)
+        \\  peak_rss      1.16MB ± 23.2KB  1.15MB … 1.22MB    0 (0%)
+        \\  minor_faults    62.3 ± 0.58      60.0 … 63.0      0 (0%)
+        \\  instructions    999K ± 0.00      999K … 999K      0 (0%)
+        \\
+    , writer.buffered());
+
+    writer = .fixed(&buffer);
+    try printJsonOutput(&writer, commands, .{
+        .duration_ms = 0,
+        .min_samples = 2,
+        .max_samples = 2,
+        .max_samples_requested = null,
+        .warmup = 0,
+        .allow_failures = false,
+        .samples_stopped_by = .max_samples,
+    });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("results").?.array.items) |result| {
+        const exported = result.object.get("samples").?.object;
+        inline for (perf_measurements) |counter| {
+            const counted = comptime std.mem.eql(u8, counter.name, "instructions");
+            try std.testing.expectEqual(counted, result.object.get(counter.name).? != .null);
+            try std.testing.expectEqual(counted, exported.get(counter.name).? != .null);
+        }
+        try std.testing.expectEqual(@as(usize, 2), exported.get("wall_time").?.array.items.len);
+        try std.testing.expect(result.object.get("ratios").?.object.get("instructions_per_cycle").? == .null);
+        try std.testing.expect(result.object.get("ratios").?.object.get("cache_misses_per_reference").? == .null);
     }
 }
 

@@ -116,6 +116,7 @@ pub const Launcher = struct {
         if (pipe_stderr) {
             var pipe: [2]fd_t = undefined;
             try check(linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+            for (&pipe) |*end| end.* = try moveAboveStreams(end.*);
             streams.stderr = pipe;
         }
         return streams;
@@ -168,9 +169,13 @@ pub const Launcher = struct {
 fn openAboveStreams(path: [*:0]const u8, mode: std.posix.ACCMODE) StartError!fd_t {
     const opened = linux.open(path, .{ .ACCMODE = mode, .CLOEXEC = true }, 0);
     try check(opened);
-    if (opened > linux.STDERR_FILENO) return @intCast(opened);
-    defer _ = linux.close(@intCast(opened));
-    const moved = linux.fcntl(@intCast(opened), linux.F.DUPFD_CLOEXEC, linux.STDERR_FILENO + 1);
+    return moveAboveStreams(@intCast(opened));
+}
+
+fn moveAboveStreams(fd: fd_t) StartError!fd_t {
+    if (fd > linux.STDERR_FILENO) return fd;
+    defer _ = linux.close(fd);
+    const moved = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, linux.STDERR_FILENO + 1);
     try check(moved);
     return @intCast(moved);
 }
@@ -236,6 +241,26 @@ test "[integration] - [program start]: gives the child null output, the stderr p
     const length = try std.posix.read(pipe[0], &text);
     try std.testing.expectEqual(@as(u32, 0), status);
     try std.testing.expectEqualStrings("/dev/null\n", text[0..length]);
+}
+
+test "[edge] - [program start]: closed standard streams do not cost the program its error text" {
+    const tester = linux.fork();
+    if (tester == 0) {
+        var launcher = Launcher.init(environment_for_test.ptr) catch linux.exit_group(1);
+        for (0..3) |stream| _ = linux.close(@intCast(stream));
+        const streams = launcher.openStreams(true) catch linux.exit_group(2);
+        const pipe = streams.stderr.?;
+        for (pipe) |end| if (end <= linux.STDERR_FILENO) linux.exit_group(3);
+        const status = exitStatusForTest(&launcher, &.{ "/bin/sh", "-c", "echo reason >&2; exit 7" }, streams, "") catch linux.exit_group(4);
+        var text: [16]u8 = undefined;
+        const length = std.posix.read(pipe[0], &text) catch linux.exit_group(5);
+        linux.exit_group(if (status == 7 and std.mem.eql(u8, text[0..length], "reason\n")) 0 else 6);
+    }
+    try check(tester);
+    var status: u32 = undefined;
+    while (linux.errno(linux.wait4(@intCast(tester), @ptrCast(&status), 0, null)) == .INTR) {}
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(status));
 }
 
 test "[integration] - [program input]: every start reads the whole file, whatever the last one left" {

@@ -144,8 +144,9 @@ const usage_rest =
     \\  CLICOLOR_FORCE    if set (even empty), forces color in auto mode
     \\
     \\Requirements:
-    \\  Linux with CPU counters, which virtual machines often hide. The
-    \\  setting kernel.perf_event_paranoid must be 2 or lower.
+    \\  Linux. The CPU counters need kernel.perf_event_paranoid at 2 or
+    \\  lower, and virtual machines and containers often hide them. Without
+    \\  some or all of them, zebrac says why and reports the rest.
     \\
     \\Examples:
     \\  zebrac ./app-old ./app-new
@@ -238,8 +239,8 @@ test "[unit] - [help text]: includes current commands, limits, and output rules"
         .{ .haystack = usage_text, .needle = "fewer than two\n  samples" },
         .{ .haystack = usage_text, .needle = "any round has a 0" },
         .{ .haystack = usage_text, .needle = "NO_COLOR" },
-        .{ .haystack = usage_text, .needle = "virtual machines often hide" },
-        .{ .haystack = usage_text, .needle = "kernel.perf_event_paranoid must be 2 or lower" },
+        .{ .haystack = usage_text, .needle = "virtual machines and containers often hide" },
+        .{ .haystack = usage_text, .needle = "zebrac says why and reports the rest" },
         .{ .haystack = usage_text, .needle = "zebrac --json -- './myapp'" },
         .{ .haystack = usage_text, .needle = "https://github.com/andrewrk/poop" },
         .{
