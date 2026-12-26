@@ -1868,7 +1868,7 @@ fn runMain(init: process.Init.Minimal) !void {
         } else if (std.mem.eql(u8, arg, "-w") or std.mem.eql(u8, arg, "--warmup")) {
             warmup = parseFlagInt(usize, args, &arg_i, arg);
         } else {
-            std.debug.print("unrecognized argument: '{s}'\n{s}", .{ arg, help.usage_text });
+            std.debug.print("unrecognized argument: '{s}'\n{s}", .{ arg, help.short_usage });
             process.exit(1);
         }
     }

@@ -7,6 +7,7 @@
 //! A start that fails leaves its error in a shared page. The parent reads it after the
 //! child has ended, so it wakes up once per run and not a second time beside the program.
 //! With an input file, every run gets it opened anew, so each one reads all of it.
+//! A program gets SIGTERM when zebrac ends before it, however zebrac ended.
 //! Between fork and exec, the child makes system calls only.
 
 const std = @import("std");
@@ -79,6 +80,7 @@ pub const Streams = struct {
 pub const Launcher = struct {
     environment: [*:null]const ?[*:0]const u8,
     input_path: ?[*:0]const u8 = null,
+    zebrac_pid: linux.pid_t,
     null_fd: fd_t,
     failure: *u32,
 
@@ -95,6 +97,7 @@ pub const Launcher = struct {
         ) catch return error.SystemResources;
         return .{
             .environment = environment,
+            .zebrac_pid = linux.getpid(),
             .null_fd = null_fd,
             .failure = @ptrCast(page.ptr),
         };
@@ -140,6 +143,8 @@ pub const Launcher = struct {
     }
 
     fn becomeProgram(self: *Launcher, program: *const Program, streams: Streams) noreturn {
+        _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.TERM), 0, 0, 0);
+        if (linux.getppid() != self.zebrac_pid) linux.exit_group(127);
         const last = self.execute(program, streams);
         @atomicStore(u32, self.failure, @intFromEnum(last), .monotonic);
         linux.exit_group(127);
@@ -278,6 +283,34 @@ test "[integration] - [program input]: every start reads the whole file, whateve
     }
     launcher.input_path = "/no/such/input";
     try std.testing.expectError(error.InputNotReadable, launcher.openStreams(true));
+}
+
+test "[integration] - [program start]: a program ends when the process that started it is gone" {
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@intFromEnum(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)));
+    defer _ = linux.prctl(@intFromEnum(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try Program.prepare(arena.allocator(), &.{ "sleep", "60" }, "/usr/bin:/bin");
+    var pipe: [2]fd_t = undefined;
+    try check(linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe[0]);
+    const starter = linux.fork();
+    if (starter == 0) {
+        var launcher = Launcher.init(environment_for_test.ptr) catch linux.exit_group(1);
+        const pid = launcher.start(&program, .{}) catch linux.exit_group(1);
+        _ = linux.write(pipe[1], std.mem.asBytes(&pid), @sizeOf(linux.pid_t));
+        linux.exit_group(0);
+    }
+    _ = linux.close(pipe[1]);
+    try check(starter);
+    var status: u32 = undefined;
+    while (linux.errno(linux.wait4(@intCast(starter), @ptrCast(&status), 0, null)) == .INTR) {}
+    var pid: linux.pid_t = undefined;
+    try std.testing.expectEqual(@sizeOf(linux.pid_t), try std.posix.read(pipe[0], std.mem.asBytes(&pid)));
+    while (linux.errno(linux.wait4(pid, @ptrCast(&status), 0, null)) == .INTR) {}
+    const ended_by_signal = linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == .TERM;
+    const never_became_the_program = linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 127;
+    try std.testing.expect(ended_by_signal or never_became_the_program);
 }
 
 test "[failure] - [program start]: reports why a program did not start, and forgets it for the next one" {

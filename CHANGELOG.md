@@ -13,6 +13,11 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 - **A command before every run** (`--prepare COMMAND`): it can remove the files that a program writes, or restore those it changes. It runs before warmups too, and is not measured. If it fails, zebrac stops. The JSON names it as `prepare` in `config`.
 - **Zig 0.17**: zebrac builds from source with Zig 0.17.1 as well as 0.16.0. Both builds report the same times, memory, and instructions. The ready-made binaries are still built with 0.16.0.
 
+### Fixed
+
+- **Stopped benchmarks**: the running program ends together with zebrac.
+- **Unknown option**: the error is no longer followed by the whole help.
+
 ## [0.6.7] - 2026-12-19
 
 0.6.7 can give every run the same input, and adds CPU time and two counter ratios to the JSON. The table and all existing JSON fields are the same as in 0.6.6.
