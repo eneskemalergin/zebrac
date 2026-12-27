@@ -7,11 +7,24 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+0.7.0 runs on machines without CPU counters, can run a command before every run, and builds with Zig 0.17 as well as 0.16. Results are the same as in 0.6.7.
+
+It is the first published release since 0.6.3. The versions between added a 95% range for every change, raw samples, CPU time, and `--input`; the [changelog](https://github.com/eneskemalergin/zebrac/blob/v0.7.0/CHANGELOG.md) has them all.
+
+Four changes need action when you come from 0.6.3:
+
+- **Compare saved results only between files of the same version.** Some summaries were corrected.
+- **Update scripts that read the table.** `change` and `95% range` replace `delta`.
+- **Use `--input FILE` in place of redirected input.** Only the first run sees redirected input.
+- **Leave out `--json` for a command that is not valid UTF-8.** Together they are refused.
+
 ### Added
 
 - **Machines without CPU counters**: zebrac runs in virtual machines and containers too. It leaves out the counters that are missing and says why; in the JSON they are `null`.
-- **A command before every run** (`--prepare COMMAND`): it can remove the files that a program writes, or restore those it changes. It runs before warmups too, and is not measured. If it fails, zebrac stops. The JSON names it as `prepare` in `config`.
-- **Zig 0.17**: zebrac builds from source with Zig 0.17.1 as well as 0.16.0. Both builds report the same times, memory, and instructions. The ready-made binaries are still built with 0.16.0.
+- **Command before every run** (`--prepare COMMAND`): for example, to remove the files a program writes. It is not measured, and zebrac stops if it fails.
+- **Zig 0.17**: the source builds with 0.16.0 and 0.17.1.
 
 ### Fixed
 
@@ -20,100 +33,92 @@ zebrac is a fork of [poop](https://github.com/andrewrk/poop). The versions from 
 
 ## [0.6.7] - 2026-12-19
 
-0.6.7 can give every run the same input, and adds CPU time and two counter ratios to the JSON. The table and all existing JSON fields are the same as in 0.6.6.
+0.6.7 can give every run the same input, and adds CPU time and two ratios to the JSON. The table is the same as in 0.6.6.
 
 One change needs action:
 
-- **Use `--input FILE` in place of redirected input.** With `zebrac 'gzip -c' < data.txt`, only the first run sees the data, and it is usually a warmup. All measured runs then work on empty input.
+- **Use `--input FILE` in place of redirected input.** Only the first run sees redirected input, and it is usually a warmup.
 
 ### Added
 
-- **Input for every run** (`--input FILE`): every run, warmups included, reads the file from its start. zebrac opens it before the time starts. The JSON names the file as `input` in `config`.
-- **CPU time** (`--json`): `cpu_time` is a metric like the others, with its summary, its samples, and its comparison. It counts all cores together, so it shows whether a program does less work or only spreads it.
-- **Counter ratios** (`--json`): each result has `ratios`, with `instructions_per_cycle` and `cache_misses_per_reference`.
-  - Both divide the totals of all samples, so a short unusual run does not weigh as much as a long one.
-  - A ratio is `null` when the command has no cycles or no cache references.
+- **Input for every run** (`--input FILE`): every run reads the file from its start.
+- **CPU time** (`--json`): `cpu_time` counts all cores together.
+- **Counter ratios** (`--json`): `ratios` has `instructions_per_cycle` and `cache_misses_per_reference`.
 
 ## [0.6.6] - 2026-12-08
 
-0.6.6 puts less of zebrac into what it measures: programs start faster, small programs show their own memory, and a program measures the same by its name and by its full path. It also says why a CPU counter cannot be used. Instructions, faults, and the JSON format are the same as in 0.6.5.
+0.6.6 puts less of zebrac into what it measures, and says why a CPU counter cannot be used. The JSON format is the same as in 0.6.5.
 
 Two changes need action:
 
-- **Compare the times of very short programs only between files of the same zebrac version.** Every time is lower by a fraction of a millisecond, which matters for programs of a few milliseconds or less. The same holds for memory below 1 MB.
-- **Update any script that reads large percentages from the table.** From 1000% on, a change has no decimal, and from 10,000% on it ends in a letter, as in `+546K%`.
+- **Compare very short programs only between files of the same version.** Their times are lower by a fraction of a millisecond, and memory below 1 MB is lower too.
+- **Update scripts that read large percentages from the table.** From 10,000% on, a change ends in a letter, as in `+546K%`.
 
 ### Changed
 
-- **Start of a program** (`wall_time`): zebrac prepares the arguments, the environment, and the search through `PATH` before the time starts.
-- **Memory of small programs** (`peak_rss`): zebrac needs less than half the memory it did. Before, every program below about 650 KB showed zebrac's memory instead of its own.
-- **Denied counters**: the advice asks for `kernel.perf_event_paranoid` at 2 or lower and names the current value. The earlier advice was -1, which opens far more than zebrac needs, so you can set it back to 2. When the value is low enough already, zebrac names a container or a security policy as the possible cause.
-- **Counter check**: zebrac opens the counters once before the warmups, so a machine without them costs no runs.
-- **Help and README**: both are shorter. They also say that the two cache counters can count a different cache on another CPU, so compare them only on the same machine.
+- **Start of a program** (`wall_time`): the arguments, the environment, and `PATH` are prepared before the time starts.
+- **Memory of small programs** (`peak_rss`): programs below about 650 KB show their own memory instead of zebrac's.
+- **Denied counters**: `kernel.perf_event_paranoid` at 2 is enough. The earlier advice was -1, so you can set it back.
+- **Counter check**: zebrac opens the counters before the warmups, so a machine without them costs no runs.
 
 ### Fixed
 
-- **Program given by name**: the search through `PATH` was part of the measured time. The same program, once by name and once by full path, could show a clear difference of several percent.
-- **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such. Before, the message was only `Unexpected`, and other causes had misleading names such as `TooManyBreakpoints`.
+- **Program given by name**: it measures the same as by its full path.
+- **Counter errors**: a counter that the CPU or a virtual machine does not offer is reported as such.
 
 ## [0.6.5] - 2026-11-28
 
-0.6.5 tells you how far to trust a comparison: next to each change, the table shows a range that very likely holds the true one. It can also save every measured sample. What zebrac measures is the same as in 0.6.4, but some medians, upper quartiles, and outlier counts come out differently, because their calculation was corrected.
+0.6.5 shows how far to trust a comparison, and can save every measured sample. Some medians, upper quartiles, and outlier counts differ from 0.6.4, because their calculation was corrected.
 
 Two changes need action:
 
-- **Compare saved medians, upper quartiles, and outlier counts only between files of the same zebrac version.** All other values in the JSON keep their meaning.
-- **Update any script that reads the table.** The columns `change` and `95% range` take the place of `delta`, and an outlier count can stand more than one space from its percentage.
+- **Compare saved medians, upper quartiles, and outlier counts only between files of the same version.**
+- **Update scripts that read the table.** `change` and `95% range` replace `delta`.
 
 ### Added
 
-- **Range of the change** (`95% range`): about 95 of 100 such ranges hold the true change, and a range that holds 0% shows no clear difference. It needs 6 samples.
-- **Comparison in the JSON** (`compared_to_first`): each later command has the change and its range for every metric, as fractions. The JSON had no comparison before.
-- **Raw samples** (`--samples`): together with `--json`, the file also holds every measured sample by round, with its position in the round and its exit code.
+- **Range of the change** (`95% range`): about 95 of 100 ranges hold the true change. One that holds 0% shows no clear difference.
+- **Comparison in the JSON** (`compared_to_first`): the change and its range for every metric.
+- **Raw samples** (`--samples`): with `--json`, every measured sample by round.
 
 ### Changed
 
-- **Comparison** (`change`): commands are compared inside every round instead of by their means, so a slow moment on the machine reaches both and misleads less. A metric with a zero in any round shows `n/a`.
+- **Comparison** (`change`): commands are compared inside every round, so a slow moment on the machine misleads less.
 - **Table**: outliers, changes, and ranges line up by their digits.
-- **Default samples** (`--min-samples`): the default minimum is 6 instead of 5, because the range needs 6. A lower `--max-samples` lowers it, so `--max-samples 3` works on its own.
-- **Outlier note**: the note, and the highlight in the table, need at least two outliers in a metric.
-- **One sample**: the table shows `n/a` for its spread. The JSON keeps 0.
+- **Default samples** (`--min-samples`): 6 instead of 5, because the range needs 6. A lower `--max-samples` lowers it.
+- **Outlier note**: it needs at least two outliers in a metric.
+- **One sample**: the table shows `n/a` for its spread.
 
 ### Fixed
 
-- **Median**: with an even number of samples, it is the midpoint of the two middle values. Before, it was the upper one.
-- **Upper quartile**: it was one position too high from 4 samples on. With 4 to 7 samples, a slow run was therefore never counted as an outlier.
-- **Rounded values**: a value that rounds up keeps three digits, as in `10.0ms` and `1.00K`. Before, 9.996 ms showed as `10.00ms` and 999.7 as `1000`.
-- **Lost results** (`--json`): an output path that cannot be written is refused before the first run. Before, the benchmark ran to its end and its results were lost.
+- **Median**: with an even number of samples, it is the midpoint of the two middle values.
+- **Upper quartile**: it was one position too high from 4 samples on.
+- **Rounded values**: 9.996 ms shows as `10.0ms`, not `10.00ms`.
+- **Lost results** (`--json`): a path that cannot be written is refused before the first run.
 
 ## [0.6.4] - 2026-10-17
 
-0.6.4 protects your programs and your results: `--json` no longer overwrites a program, and it writes its file even when something cannot be printed. What zebrac measures, how it summarizes the samples, and the JSON format are the same as in 0.6.3.
+0.6.4 protects your programs and your results when you use `--json`. Measurements are the same as in 0.6.3.
 
 One change needs action:
 
-- **Leave out `--json` for a command whose text is not valid UTF-8.** Together they now stop with an error before anything runs. Without `--json`, the command runs as before.
+- **Leave out `--json` for a command that is not valid UTF-8.** Together they are refused before anything runs.
 
 ### Added
 
-- **One-sample note**: when each command has only one measured sample, a note on stderr says that one sample cannot show spread.
+- **One-sample note**: zebrac says that one sample per command cannot show spread.
 
 ### Changed
 
-- **Help and README**:
-  - All runs share one standard input, so only the first run that reads it gets the data. Both texts show how to give every run the same input.
-  - The five CPU counters cover user-mode work only.
-  - The README starts with an example report and the ready-made binaries.
-- **Logo**: zebrac has a new logo, drawn for light and dark pages. The files that carry the Z of the Zig logo are licensed under CC BY-SA 4.0, as `NOTICE` explains.
+- **Help and README**: both say that only the first run gets redirected input, and that the CPU counters cover user-mode work only.
+- **Logo**: zebrac has a new logo. `NOTICE` has the license of the files with the Z of the Zig logo.
 
 ### Fixed
 
-- **Overwritten programs** (`--json`): zebrac refuses an output path that names a program, before anything runs. Before, `zebrac --json ./app-old ./app-new` took `./app-old` as the path and replaced that program with JSON.
-- **Lost results** (`--json`): the file is written even when the table or a note cannot be printed, as in `zebrac --json=r.json ./app | head -1`.
-- **Command text** (`--json`): `command` and `argv` are always text. Before, text that is not valid UTF-8 became a list of numbers.
-- **Failed warmups**:
-  - A command that crashes in a warmup is named together with its signal.
-  - A command that fails in a warmup gets the same `--allow-failures` hint as in a measured run.
+- **Overwritten programs** (`--json`): `zebrac --json ./app-old ./app-new` took `./app-old` as the output path and replaced the program. Such a path is refused.
+- **Lost results** (`--json`): the file is written even when the table cannot be printed, as in `zebrac --json=r.json ./app | head -1`.
+- **Command text** (`--json`): `command` and `argv` are always text, never a list of numbers.
+- **Failed warmups**: a crash is named with its signal, and a failure gets the `--allow-failures` hint.
 
 ## [0.6.3] - 2026-09-30
 
@@ -385,6 +390,7 @@ Display and terminal polish: sampling and stats are unchanged, but what you see 
 - **MIT license**
 - `--help` flag with grouped Sampling and Output sections
 
+[0.7.0]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.7.0
 [0.6.7]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.7
 [0.6.6]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.6
 [0.6.5]: https://github.com/eneskemalergin/zebrac/releases/tag/v0.6.5

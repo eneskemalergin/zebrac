@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-pub const version = "0.6.7";
+pub const version = "0.7.0";
 
 pub const max_samples_cap: u64 = 10_000;
 const wrap_width: usize = 78;
